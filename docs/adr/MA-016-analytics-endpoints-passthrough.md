@@ -1,127 +1,127 @@
-# MA-016: meta-api expõe endpoints de analytics (conversation + template)
+# MA-016: meta-api exposes analytics endpoints (conversation + template)
 
-**Status:** Proposta
-**Data:** 2026-06-02
-**Decisor(es):** Bernard Tavares (fundador), equipe Bevox
-**Revisor(es):** —
-**Bloqueia:** Sub-projeto **Cleanup** da migração bevox-direct → meta-api
-(critério "zero `graph.facebook.com`"). **Não** bloqueia Foundation/Dispatch.
+**Status:** Proposed
+**Date:** 2026-06-02
+**Decision maker(s):** Bernard Tavares (founder), Bevox team
+**Reviewer(s):** —
+**Blocks:** the **Cleanup** sub-project of the bevox-direct → meta-api migration
+(the "zero `graph.facebook.com`" criterion). It does **not** block Foundation/Dispatch.
 
 ---
 
-> **ADR de intenção/backlog.** Carimba a decisão de *direção* (o meta-api ganha
-> analytics) para destravar o planejamento da migração do bevox-direct. O
-> **design concreto fica para o spec** — ver "Escopo deixado para o spec".
+> **Intent/backlog ADR.** It records the *direction* decision (meta-api gains
+> analytics) to unblock planning of the bevox-direct migration. The
+> **concrete design is left to the spec**: see "Scope left to the spec".
 
-## Contexto
+## Context
 
-ADR-012 (bevox-knowledge) estabelece o meta-api como **gateway único** da Meta:
-nenhum consumer Bevox fala com `graph.facebook.com` direto. Hoje o meta-api
-**não expõe analytics** — zero endpoints de insights/métricas.
+ADR-012 (bevox-knowledge) establishes meta-api as the **single gateway** to Meta:
+no Bevox consumer talks to `graph.facebook.com` directly. Today meta-api
+**exposes no analytics**: zero insights/metrics endpoints.
 
-O consumer **bevox-direct** ainda lê **direto do Graph**, num job diário, dois
-endpoints: `conversation_analytics` (custo/conversas) e `template_analytics`
-(qualidade/uso de template) — em `apps/api/src/services/metrics.service.ts` +
+The **bevox-direct** consumer still reads **directly from the Graph API**, in a daily job, from two
+endpoints: `conversation_analytics` (cost/conversations) and `template_analytics`
+(template quality/usage), in `apps/api/src/services/metrics.service.ts` +
 `jobs/metrics-sync.job.ts`.
 
-A migração do bevox-direct para o meta-api (PRD `2026-05-07-bevox-meta-api-migration-prd.md`)
-tem um sub-projeto **Cleanup** que **dropa o token Meta** do bevox-direct e
-exige "zero `graph.facebook.com`". Sem analytics no meta-api, o bevox-direct ou
-(a) perde a leitura de analytics (sem token), ou (b) mantém um token só pra
-isso — violando ADR-012 e re-introduzindo custódia de token. Nenhum dos dois é
-aceitável.
+The migration of bevox-direct to meta-api (PRD `2026-05-07-bevox-meta-api-migration-prd.md`)
+has a **Cleanup** sub-project that **drops the Meta token** from bevox-direct and
+requires "zero `graph.facebook.com`". Without analytics in meta-api, bevox-direct either
+(a) loses its analytics reads (no token), or (b) keeps a token just for
+that, violating ADR-012 and re-introducing token custody. Neither is
+acceptable.
 
-## Alternativas consideradas
+## Alternatives considered
 
-### Opção A — meta-api expõe analytics read-only (escolhida)
+### Option A: meta-api exposes read-only analytics (chosen)
 
-O meta-api ganha endpoints read-only, multi-tenant, que fazem passthrough das
-Analytics da Graph API (conversation + template), escopados por tenant/WABA e
-usando o token cifrado da WABA (MA-008). O consumer chama o meta-api, não a Meta.
+meta-api gains read-only, multi-tenant endpoints that pass through the
+Graph API Analytics (conversation + template), scoped by tenant/WABA and
+using the WABA's encrypted token (MA-008). The consumer calls meta-api, not Meta.
 
-**Prós:**
-- Fecha "zero `graph.facebook.com`" do Cleanup sem perder analytics.
-- Preserva a não-custódia de token no bevox-direct (ganho central da migração).
-- Mantém o boundary de ADR-012 (gateway único) consistente.
+**Pros:**
+- Closes the Cleanup's "zero `graph.facebook.com`" criterion without losing analytics.
+- Preserves token non-custody in bevox-direct (the core gain of the migration).
+- Keeps the ADR-012 boundary (single gateway) consistent.
 
-**Contras:**
-- Novo módulo no meta-api — trabalho não trivial.
+**Cons:**
+- A new module in meta-api: non-trivial work.
 
-### Opção B — bevox-direct mantém um token Meta só para analytics
+### Option B: bevox-direct keeps a Meta token for analytics only
 
-Manter no bevox-direct um token Meta de leitura, exclusivo para os dois
-endpoints de analytics, e não migrar essa parte.
+Keep a read-only Meta token in bevox-direct, used only for the two
+analytics endpoints, and don't migrate that part.
 
-**Prós:**
-- Zero trabalho no meta-api.
+**Pros:**
+- Zero work in meta-api.
 
-**Contras:**
-- Viola ADR-012 (consumer falando direto com o Graph).
-- Re-introduz custódia/rotação de token no bevox-direct — exatamente o que a
-  migração elimina.
-- Deixa o critério "zero `graph.facebook.com`" do Cleanup permanentemente aberto.
+**Cons:**
+- Violates ADR-012 (a consumer talking directly to the Graph API).
+- Re-introduces token custody/rotation in bevox-direct, exactly what the
+  migration eliminates.
+- Leaves the Cleanup's "zero `graph.facebook.com`" criterion permanently open.
 
-## Decisão
+## Decision
 
-**O meta-api passa a expor endpoints de analytics read-only, multi-tenant,
-escopados por tenant/WABA, fazendo passthrough das Analytics da Graph API
-(conversation analytics + template analytics) e usando o token cifrado da WABA
-(MA-008) — substituindo o consumo direto do Graph pelos consumers.**
+**meta-api will expose read-only, multi-tenant analytics endpoints,
+scoped by tenant/WABA, passing through the Graph API Analytics
+(conversation analytics + template analytics) and using the WABA's encrypted token
+(MA-008), replacing direct Graph consumption by the consumers.**
 
-Forma exata dos endpoints, parâmetros e estratégia de cache ficam para o spec.
+The exact shape of the endpoints, parameters and caching strategy are left to the spec.
 
-### Escopo deixado para o spec (não decidir aqui)
+### Scope left to the spec (not decided here)
 
-- Passthrough puro vs. persistir/cache com TTL — analytics Meta tem latência e custo.
-- Forma dos endpoints (ex.: `GET /v1/tenants/{id}/wabas/{waba_id}/analytics/conversations`
-  e `.../analytics/templates`) + parâmetros (range, granularity, métricas/dimensões).
-- Rate limit e scoping; reuso do token cifrado da WABA (MA-008).
-- Redação/PII nas métricas retornadas.
+- Pure passthrough vs. persistence/cache with a TTL: Meta analytics has latency and cost.
+- Endpoint shape (e.g. `GET /v1/tenants/{id}/wabas/{waba_id}/analytics/conversations`
+  and `.../analytics/templates`) + parameters (range, granularity, metrics/dimensions).
+- Rate limiting and scoping; reuse of the WABA's encrypted token (MA-008).
+- Redaction/PII in the returned metrics.
 
-## Consequências
+## Consequences
 
-### Positivas
+### Positive
 
-- Fecha o critério "zero `graph.facebook.com`" do Cleanup do bevox-direct.
-- Mantém o ganho de não-custódia de token no consumer.
-- Reforça o boundary de gateway único (ADR-012).
+- Closes the "zero `graph.facebook.com`" criterion of the bevox-direct Cleanup.
+- Keeps the token non-custody gain in the consumer.
+- Reinforces the single-gateway boundary (ADR-012).
 
-### Negativas / riscos aceitos
+### Negative / accepted risks
 
-- **Novo módulo de superfície read da Meta** — custo de build + manutenção, e
-  expõe o meta-api a quotas/latência das Analytics da Meta (que diferem do hot
-  path de messaging). Aceito: é o preço de honrar ADR-012; mitigação (cache/TTL)
-  fica para o spec.
-- **Decifra token da WABA fora do hot path de messaging** (MA-008) — analytics
-  passa a ser mais um caminho que decifra `access_token` em memória. Confronta o
-  invariante CLAUDE.md §4.4 (token nunca em log/response/Sentry): o token deve
-  permanecer variável local de escopo de função e a chamada Meta passar por
-  `serializeErrorRedacted`. Confronto com `.claude/rules/secrets-never-log.md`
-  obrigatório no PR do spec/implementação.
-- **PII nas métricas** — analytics Meta pode carregar dimensões sensíveis; a
-  redação/allowlist do payload fica como requisito explícito do spec (não
-  retornar dimensão crua sem allowlist).
+- **A new read surface on Meta**: build + maintenance cost, and it
+  exposes meta-api to Meta Analytics quotas/latency (which differ from the
+  messaging hot path). Accepted: it's the price of honouring ADR-012; mitigation (cache/TTL)
+  is left to the spec.
+- **Decrypts the WABA token outside the messaging hot path** (MA-008): analytics
+  becomes one more path that decrypts `access_token` in memory. It must be checked against the
+  CLAUDE.md §4.4 invariant (token never in logs/responses/Sentry): the token must
+  remain a function-scoped local variable and the Meta call must go through
+  `serializeErrorRedacted`. A check against `.claude/rules/secrets-never-log.md`
+  is mandatory in the spec/implementation PR.
+- **PII in the metrics**: Meta analytics may carry sensitive dimensions; payload
+  redaction/allowlisting is an explicit requirement for the spec (never
+  return a raw dimension without an allowlist).
 
-### Neutras
+### Neutral
 
-- Gate do **Cleanup** (último sub-projeto da migração), não de Foundation/Dispatch
-  — pode ser construído em paralelo sem bloquear as fases iniciais.
+- It gates the **Cleanup** (the last sub-project of the migration), not Foundation/Dispatch,
+  so it can be built in parallel without blocking the early phases.
 
-## Plano de implementação
+## Implementation plan
 
-1. Escrever o spec de design (endpoints, parâmetros, cache/TTL, rate limit,
-   redação) — resolve as questões "deixadas para o spec".
-2. Implementar o módulo `analytics` (read-only) seguindo o spec.
-3. Migrar o `metrics-sync.job.ts` do bevox-direct para consumir o meta-api.
-4. Fechar o critério "zero `graph.facebook.com`" no Cleanup + dropar o token Meta
-   do bevox-direct.
+1. Write the design spec (endpoints, parameters, cache/TTL, rate limiting,
+   redaction): this settles the questions "left to the spec".
+2. Implement the (read-only) `analytics` module following the spec.
+3. Migrate bevox-direct's `metrics-sync.job.ts` to consume meta-api.
+4. Close the "zero `graph.facebook.com`" criterion in the Cleanup + drop the Meta token
+   from bevox-direct.
 
-## Referências
+## References
 
-- ADR-012 (gateway boundary — bevox-knowledge).
-- PRD de migração bevox-direct → meta-api
+- ADR-012 (gateway boundary, bevox-knowledge).
+- bevox-direct → meta-api migration PRD
   (`bevox-knowledge/35_specs/bevox-direct/2026-05-07-bevox-meta-api-migration-prd.md`).
-- ADR MA-008 — Cifra de tokens Meta (reuso do token cifrado da WABA para chamar
+- ADR MA-008: Meta token encryption (reuse of the WABA's encrypted token to call
   Graph analytics).
-- ADR MA-004 — Multi-WABA por tenant (scoping tenant/WABA).
-- `.claude/rules/secrets-never-log.md` (confronto §4.4 — token + redação de PII).
+- ADR MA-004: Multi-WABA per tenant (tenant/WABA scoping).
+- `.claude/rules/secrets-never-log.md` (§4.4 check: token + PII redaction).
