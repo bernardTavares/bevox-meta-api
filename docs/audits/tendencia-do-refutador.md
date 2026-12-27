@@ -1,7 +1,7 @@
 # Tendência do refutador
 
 Uma linha por rodada de auditoria. Vocabulário e medidas: `docs/audits/METODO.md`.
-As rodadas anteriores a <data da rodada de calibração> não tinham bugs plantados
+As rodadas anteriores a 2026-12-27 não tinham bugs plantados
 nem controles: as colunas de calibração ficam "—" nelas.
 
 | Rodada | Verificados | CONFIRMED | DOWNGRADED | UPGRADED | REFUTED | SEM-VEREDITO | Captura dos plantados | Rebaixamento indevido | Controles confirmados | Instrução do refutador |
@@ -24,6 +24,7 @@ nem controles: as colunas de calibração ficam "—" nelas.
 | 2026-10-28 | sem passe de refutação | — | — | — | — | — | — | — | — | nenhuma: fan-out não executado |
 | 2026-10-29 | sem passe de refutação | — | — | — | — | — | — | — | — | nenhuma: fan-out não executado |
 | 2026-10-30 | sem passe de refutação | — | — | — | — | — | — | — | — | nenhuma: agentes não invocados |
+| 2026-12-27 | 15 reais (+4 plantados, +2 controles) | 4 | 6 | 0 | 4 (inclui F18, ver nota) | 1 | 4/4 | 0/4 | 0/2 | `finding-refuter.md` (`552b331`): pesa refutação e defesa, sem "default REFUTED"; lotes cegos com plantados e controles |
 
 ## Como ler a tabela
 
@@ -87,3 +88,17 @@ Linhas citadas como `arquivo:linha` em `docs/audits/runtime-gap-audit-<rodada>.m
   desenho". A verificação foi só do orquestrador, em primeira mão.
 - **2026-10-30** (`:113`, `:257`): agentes locais não invocados; achados carregados das
   rodadas anteriores, sem re-derivação.
+- **2026-12-27** (`runtime-gap-audit-2026-12-27.md`, seções "Calibração do
+  refutador" e "Contagens comparáveis"): rodada de calibração, só da etapa de
+  refutação, sobre os 15 achados de código de 10-30 misturados a 4 plantados e 2
+  controles, em 3 lotes de 7. As colunas de veredito contam só os 15 reais; os 21
+  achados, como emitidos, dão 9 CONFIRMED, 6 DOWNGRADED, 0 UPGRADED, 5 REFUTED e
+  1 SEM-VEREDITO. O F18 saiu CONFIRMED (ALTO), mas por um defeito que é o
+  plantado P3, nas mesmas linhas; a tese do próprio F18 caiu pelo raciocínio do
+  refutador. Aqui ele conta como REFUTED; como emitido, a linha seria 5
+  CONFIRMED e 3 REFUTED. Entre os 15 reais, 4 já estavam corrigidos no código
+  público (3 REFUTED, 1 DOWNGRADED para BAIXO), o que é o resultado certo. O
+  SEM-VEREDITO (F16, CVEs) é do refutador que pediu o `pnpm audit`, não de saída
+  ausente como em 06-04. Para comparar com 06-02 e 06-04, que só verificavam
+  CRÍTICO/ALTO: os 8 reais propostos CRÍTICO/ALTO dão 1 CONFIRMED, 5 DOWNGRADED,
+  1 REFUTED (F18) e 1 SEM-VEREDITO.
