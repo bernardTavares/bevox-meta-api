@@ -16,6 +16,7 @@
 import * as Sentry from "@sentry/node";
 
 import { env } from "@/config/env.js";
+import { scrubEventRequest, type EventRequestLike } from "@/lib/event-request.js";
 import { logger } from "@/lib/logger.js";
 import { redactStringSecrets } from "@/lib/redact.js";
 
@@ -53,8 +54,9 @@ export async function initTelemetry(): Promise<void> {
     Sentry.init({
       dsn: cfg.SENTRY_DSN,
       environment: cfg.NODE_ENV,
-      // PII: scrubbed pelo logger.redact() na app; Sentry default já remove
-      // headers Authorization/Cookie. Não enviar request body.
+      // `sendDefaultPii: false` does not keep a credential in: the library adds
+      // every header of the request to every event, authorization included.
+      // `scrubEventRequest` is what leaves only a few named ones.
       maxBreadcrumbs: 50,
       sendDefaultPii: false,
       // A2 fix (audit 2026-06-02): `beforeSend` passa stack/message/values
@@ -63,6 +65,8 @@ export async function initTelemetry(): Promise<void> {
       // de libs externas. Mantém shape Sentry intacto; só rewrites strings
       // que casem shapes JWT (`eyJ…`)/Meta long-lived (`EAA…`)/Bearer.
       beforeSend: scrubSentryEvent,
+      // Traces are off here, but SENTRY_TRACES_SAMPLE_RATE can turn them on.
+      beforeSendTransaction: (event) => scrubEventRequest(event),
     });
     logger().info({ env: cfg.NODE_ENV }, "Sentry initialized");
   }
@@ -157,6 +161,9 @@ export function __resetTelemetryForTests(): void {
  * tokens em mensagens de erro mandam segredo cru ao Sentry. Exported só
  * para teste; passado como callback no `Sentry.init`.
  *
+ * Of the request, it leaves only what helps to find the error
+ * (`scrubEventRequest`).
+ *
  * Tipado como `(event: any) => typeof event` para encaixar tanto no contract
  * do Sentry (`(ErrorEvent) => ErrorEvent | null`) quanto em testes que
  * passam `Record<string, unknown>`. Mutação in-place; sempre retorna o
@@ -164,6 +171,7 @@ export function __resetTelemetryForTests(): void {
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function scrubSentryEvent<T extends Record<string, any>>(event: T): T {
+  scrubEventRequest(event as EventRequestLike);
   const ev = event as unknown as {
     message?: unknown;
     exception?: {
