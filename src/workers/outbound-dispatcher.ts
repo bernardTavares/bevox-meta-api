@@ -9,6 +9,11 @@
  *   5. Errors retryable propagam → BullMQ retenta com backoff exponencial
  *      (até `attempts` configurado em queues.ts).
  *
+ * BullMQ runs a job again after a retryable error, and also when the process
+ * that had it died or lost its lock. The message still leaves once: every run
+ * claims the same key in the database (`sendMessage`), and one that finds that
+ * Meta may have the message ends the job as `SEND_OUTCOME_UNKNOWN`.
+ *
  * Spawned via `pnpm worker:out` em produção. Em testes, exportamos a função
  * `processOutboundJob` para invocação direta.
  */
@@ -27,6 +32,7 @@ import { unsealOutboundJobSecrets } from "@/lib/job-seal.js";
 import { installShutdownHandlers, registerShutdownHook } from "@/lib/shutdown.js";
 import { startWorkerMetricsServer } from "@/lib/worker-metrics-server.js";
 import { incrementAttempts, updateJobStatus } from "@/modules/messages/repository.js";
+import { hashBody } from "@/modules/idempotency/service.js";
 import { sendMessage } from "@/modules/messages/service.js";
 import type { SendMessageBody } from "@/modules/messages/schemas.js";
 
@@ -98,13 +104,16 @@ export async function processOutboundJob(payload: OutboundJobPayload): Promise<v
   let result;
   let callbackPayload: CallbackPayload;
   try {
-    result = await sendMessage({
-      appId: payload.app_id,
+    ({ answer: result } = await sendMessage({
       tenantId: payload.tenant_id,
-      // Idempotency key derivada do job_id pra não conflitar com outras chaves.
-      idempotencyKey: `async:${payload.job_id}`,
+      claim: {
+        appId: payload.app_id,
+        // Idempotency key derivada do job_id pra não conflitar com outras chaves.
+        key: `async:${payload.job_id}`,
+        requestHash: hashBody(requestBody),
+      },
       body: requestBody as unknown as SendMessageBody,
-    });
+    }));
     await updateJobStatus(payload.job_id, {
       status: "sent",
       providerMessageId: result.provider_message_id,
@@ -122,7 +131,11 @@ export async function processOutboundJob(payload: OutboundJobPayload): Promise<v
     const message = err instanceof Error ? err.message : String(err);
     const code = isAppError(err) ? err.code : "INTERNAL";
     const isRetryable =
-      isAppError(err) && (err.code === "META_UNAVAILABLE" || err.code === "RATE_LIMITED");
+      isAppError(err) &&
+      (err.code === "META_UNAVAILABLE" ||
+        err.code === "RATE_LIMITED" ||
+        // Another run of this job has it: the next one reads how that ended.
+        err.code === "IDEMPOTENCY_IN_PROGRESS");
 
     await updateJobStatus(payload.job_id, {
       status: isRetryable ? "queued" : "failed",

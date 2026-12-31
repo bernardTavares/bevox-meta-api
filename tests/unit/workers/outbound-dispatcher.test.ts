@@ -83,6 +83,8 @@ beforeAll(() => {
   __resetKmsClientForTests();
 });
 
+const answered = (answer: Record<string, unknown>) => ({ answer, replayed: false });
+
 const APP_ID = "00000000-0000-7000-8000-000000000001";
 const TENANT_ID = "00000000-0000-7000-8000-000000000002";
 
@@ -158,12 +160,14 @@ describe("processOutboundJob — happy path", () => {
       callback_url: "https://app.example.com/cb",
       callback_secret: "shared-secret-123",
     });
-    msgService.sendMessage.mockResolvedValueOnce({
-      message_id: "msg-1",
-      provider_message_id: "wamid.AAA",
-      channel: "whatsapp",
-      status: "sent",
-    });
+    msgService.sendMessage.mockResolvedValueOnce(
+      answered({
+        message_id: "msg-1",
+        provider_message_id: "wamid.AAA",
+        channel: "whatsapp",
+        status: "sent",
+      }),
+    );
     undiciState.request.mockResolvedValueOnce({
       statusCode: 200,
       body: { dump: async () => undefined },
@@ -192,9 +196,12 @@ describe("processOutboundJob — happy path", () => {
 
     expect(msgService.sendMessage).toHaveBeenCalledTimes(1);
     expect(msgService.sendMessage).toHaveBeenCalledWith({
-      appId: APP_ID,
       tenantId: TENANT_ID,
-      idempotencyKey: `async:${payload.job_id}`,
+      claim: {
+        appId: APP_ID,
+        key: `async:${payload.job_id}`,
+        requestHash: expect.stringMatching(/^[0-9a-f]{64}$/),
+      },
       body: payload._testRequestBody,
     });
 
@@ -221,12 +228,14 @@ describe("processOutboundJob — happy path", () => {
 
   it("sem callback_url → não chama undici.request", async () => {
     const payload = await makePayload();
-    msgService.sendMessage.mockResolvedValueOnce({
-      message_id: "msg-1",
-      provider_message_id: "wamid.BBB",
-      channel: "whatsapp",
-      status: "sent",
-    });
+    msgService.sendMessage.mockResolvedValueOnce(
+      answered({
+        message_id: "msg-1",
+        provider_message_id: "wamid.BBB",
+        channel: "whatsapp",
+        status: "sent",
+      }),
+    );
 
     await processOutboundJob(payload);
 
@@ -239,12 +248,14 @@ describe("processOutboundJob — happy path", () => {
 
   it("callback_url sem secret → POST sem x-bevox-signature-256", async () => {
     const payload = await makePayload({ callback_url: "https://app.example.com/cb" });
-    msgService.sendMessage.mockResolvedValueOnce({
-      message_id: "msg-1",
-      provider_message_id: "wamid.CCC",
-      channel: "whatsapp",
-      status: "sent",
-    });
+    msgService.sendMessage.mockResolvedValueOnce(
+      answered({
+        message_id: "msg-1",
+        provider_message_id: "wamid.CCC",
+        channel: "whatsapp",
+        status: "sent",
+      }),
+    );
     undiciState.request.mockResolvedValueOnce({
       statusCode: 200,
       body: { dump: async () => undefined },
@@ -289,6 +300,17 @@ describe("processOutboundJob — erros retryable", () => {
     });
 
     // Callback NÃO disparado em retryable (BullMQ vai retentar).
+    expect(undiciState.request).not.toHaveBeenCalled();
+  });
+
+  it("IDEMPOTENCY_IN_PROGRESS (another run has it) → queued + re-throw + sem callback", async () => {
+    const payload = await makePayload({ callback_url: "https://app.example.com/cb" });
+    msgService.sendMessage.mockRejectedValueOnce(
+      new AppError({ code: "IDEMPOTENCY_IN_PROGRESS", message: "running" }),
+    );
+    await expect(processOutboundJob(payload)).rejects.toMatchObject({
+      code: "IDEMPOTENCY_IN_PROGRESS",
+    });
     expect(undiciState.request).not.toHaveBeenCalled();
   });
 
@@ -385,6 +407,24 @@ describe("processOutboundJob — erros terminais", () => {
     });
   });
 
+  it("SEND_OUTCOME_UNKNOWN → failed + callback com o código + sem re-throw", async () => {
+    const payload = await makePayload({ callback_url: "https://app.example.com/cb" });
+    msgService.sendMessage.mockRejectedValueOnce(
+      new AppError({ code: "SEND_OUTCOME_UNKNOWN", message: "nobody knows" }),
+    );
+    undiciState.request.mockResolvedValueOnce({ statusCode: 200 });
+    await expect(processOutboundJob(payload)).resolves.toBeUndefined();
+    expect(msgRepo.updateJobStatus).toHaveBeenLastCalledWith(
+      payload.job_id,
+      expect.objectContaining({
+        status: "failed",
+        lastError: "SEND_OUTCOME_UNKNOWN: nobody knows",
+      }),
+    );
+    const [, opts] = undiciState.request.mock.calls[0]! as [string, any];
+    expect(JSON.parse(opts.body).error.code).toBe("SEND_OUTCOME_UNKNOWN");
+  });
+
   it("INVALID_INPUT → failed + callback + sem re-throw", async () => {
     const payload = await makePayload({ callback_url: "https://app.example.com/cb" });
     msgService.sendMessage.mockRejectedValueOnce(
@@ -423,12 +463,14 @@ describe("processOutboundJob — callback best-effort", () => {
       callback_url: "https://app.example.com/cb",
       callback_secret: "secret",
     });
-    msgService.sendMessage.mockResolvedValueOnce({
-      message_id: "msg-1",
-      provider_message_id: "wamid.DDD",
-      channel: "whatsapp",
-      status: "sent",
-    });
+    msgService.sendMessage.mockResolvedValueOnce(
+      answered({
+        message_id: "msg-1",
+        provider_message_id: "wamid.DDD",
+        channel: "whatsapp",
+        status: "sent",
+      }),
+    );
     undiciState.request.mockResolvedValueOnce({
       statusCode: 503,
       body: { dump: async () => undefined },
@@ -448,12 +490,14 @@ describe("processOutboundJob — callback best-effort", () => {
       callback_url: "https://app.example.com/cb",
       callback_secret: "secret",
     });
-    msgService.sendMessage.mockResolvedValueOnce({
-      message_id: "msg-1",
-      provider_message_id: "wamid.EEE",
-      channel: "whatsapp",
-      status: "sent",
-    });
+    msgService.sendMessage.mockResolvedValueOnce(
+      answered({
+        message_id: "msg-1",
+        provider_message_id: "wamid.EEE",
+        channel: "whatsapp",
+        status: "sent",
+      }),
+    );
     undiciState.request.mockRejectedValueOnce(new Error("ECONNRESET"));
 
     await expect(processOutboundJob(payload)).resolves.toBeUndefined();
@@ -486,12 +530,12 @@ describe("processOutboundJob — ordem de operações", () => {
     });
     msgService.sendMessage.mockImplementationOnce(async () => {
       order.push("send");
-      return {
+      return answered({
         message_id: "msg-1",
         provider_message_id: "wamid.FFF",
         channel: "whatsapp",
         status: "sent",
-      };
+      });
     });
 
     await processOutboundJob(payload);

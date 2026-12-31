@@ -16,6 +16,8 @@ export const ERROR_CODES = [
   "NOT_FOUND",
   "CONFLICT",
   "IDEMPOTENCY_CONFLICT",
+  "IDEMPOTENCY_IN_PROGRESS",
+  "SEND_OUTCOME_UNKNOWN",
   "RATE_LIMITED",
   "META_UNAVAILABLE",
   "META_REJECTED",
@@ -36,6 +38,8 @@ const HTTP_STATUS_BY_CODE: Record<ErrorCode, number> = {
   // colisões de chave+body diferentes; antes recebiam 409 e quebravam o
   // contrato.
   IDEMPOTENCY_CONFLICT: 422,
+  IDEMPOTENCY_IN_PROGRESS: 409,
+  SEND_OUTCOME_UNKNOWN: 409,
   RATE_LIMITED: 429,
   META_UNAVAILABLE: 502,
   META_REJECTED: 422,
@@ -100,6 +104,27 @@ export const errors = {
       code: "IDEMPOTENCY_CONFLICT",
       message: `Idempotency key "${key}" reused with different payload`,
       details: { key, ...details },
+    }),
+
+  /** The first request with this key has not ended: asking again later says how it did. */
+  idempotencyInProgress: (retryAfterSec: number) =>
+    new AppError({
+      code: "IDEMPOTENCY_IN_PROGRESS",
+      message: "A request with this Idempotency-Key is still in progress",
+      details: { retry_after_seconds: retryAfterSec },
+    }),
+
+  /**
+   * Meta was called and nobody knows whether it took the message. Not a
+   * failure to try again: under the same key the message is never sent again.
+   */
+  sendOutcomeUnknown: (cause?: unknown, details?: Record<string, unknown>) =>
+    new AppError({
+      code: "SEND_OUTCOME_UNKNOWN",
+      message:
+        "The message may have been sent and there is no way to know; it will not be sent again under this Idempotency-Key",
+      details,
+      cause,
     }),
 
   rateLimited: (retryAfterSec: number, scope: string) =>

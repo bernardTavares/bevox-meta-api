@@ -47,6 +47,16 @@ export const metaRequestDuration = new Histogram({
   registers: [registry],
 });
 
+/**
+ * Sendings that ended with nobody knowing whether Meta took the message. They
+ * are answered 409, so the alert on 5xx does not see them: this counter does.
+ */
+export const sendOutcomeUnknownTotal = new Counter({
+  name: "bevox_meta_api_send_outcome_unknown_total",
+  help: "Envios em que não se sabe se a Meta aceitou a mensagem",
+  registers: [registry],
+});
+
 // ---------------------------------------------------------------------------
 // BullMQ
 // ---------------------------------------------------------------------------

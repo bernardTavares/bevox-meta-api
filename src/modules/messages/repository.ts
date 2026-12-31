@@ -8,8 +8,11 @@ import { and, eq, sql } from "drizzle-orm";
 import { outboundJobs, type OutboundJob } from "@db/schema/index.js";
 
 import { getDb } from "@/db/client.js";
+import { uuidv7 } from "@/lib/uuid.js";
+import { endClaim, type ClaimEnd } from "@/modules/idempotency/repository.js";
 
 export interface CreateOutboundJobInput {
+  id: string;
   tenantId: string;
   appId: string;
   idempotencyKey: string;
@@ -29,16 +32,26 @@ export async function insertQueuedJob(input: {
   channel: "whatsapp" | "instagram";
   payloadJson: Record<string, unknown>;
 }): Promise<OutboundJob> {
+  const fresh = {
+    id: uuidv7(),
+    tenantId: input.tenantId,
+    channel: input.channel,
+    payloadJson: input.payloadJson,
+    status: "queued" as const,
+    attempts: 0,
+    providerMessageId: null,
+    lastError: null,
+    createdAt: sql`now()`,
+    completedAt: null,
+  };
   const [row] = await getDb()
     .insert(outboundJobs)
-    .values({
-      tenantId: input.tenantId,
-      appId: input.appId,
-      idempotencyKey: input.idempotencyKey,
-      channel: input.channel,
-      payloadJson: input.payloadJson,
-      status: "queued",
-      attempts: 0,
+    .values({ appId: input.appId, idempotencyKey: input.idempotencyKey, ...fresh })
+    // The caller holds the key: what is here is a try that did not send, or
+    // one older than the key's window. The new job takes its place.
+    .onConflictDoUpdate({
+      target: [outboundJobs.appId, outboundJobs.idempotencyKey],
+      set: fresh,
     })
     .returning();
   if (!row) throw new Error("outbound_job insert returned no row");
@@ -84,22 +97,41 @@ export async function incrementAttempts(jobId: string): Promise<void> {
     .where(eq(outboundJobs.id, jobId));
 }
 
-export async function insertOutboundJob(input: CreateOutboundJobInput): Promise<OutboundJob> {
-  const [row] = await getDb()
-    .insert(outboundJobs)
-    .values({
-      tenantId: input.tenantId,
-      appId: input.appId,
-      idempotencyKey: input.idempotencyKey,
-      channel: input.channel,
-      payloadJson: input.payloadJson,
-      status: input.status,
-      attempts: input.attempts,
-      providerMessageId: input.providerMessageId,
-      lastError: input.lastError,
-      completedAt: input.completedAt,
-    })
-    .returning();
-  if (!row) throw new Error("outbound_job insert returned no row");
-  return row;
+/**
+ * Records how a sending ended and settles its key, both or neither.
+ *
+ * The same key may come here more than once: after a refusal the key is free,
+ * and the next try takes the place of the one before it, under an id of its
+ * own. Until this commits the key stays claimed, which never sends again.
+ */
+export async function settleSend(input: CreateOutboundJobInput, end: ClaimEnd): Promise<void> {
+  const row = {
+    id: input.id,
+    tenantId: input.tenantId,
+    channel: input.channel,
+    payloadJson: input.payloadJson,
+    status: input.status,
+    providerMessageId: input.providerMessageId,
+    lastError: input.lastError,
+    completedAt: input.completedAt,
+  };
+  await getDb().transaction(async (tx) => {
+    await tx
+      .insert(outboundJobs)
+      .values({
+        appId: input.appId,
+        idempotencyKey: input.idempotencyKey,
+        attempts: input.attempts,
+        ...row,
+      })
+      .onConflictDoUpdate({
+        target: [outboundJobs.appId, outboundJobs.idempotencyKey],
+        set: {
+          ...row,
+          attempts: sql`${outboundJobs.attempts} + ${input.attempts}`,
+          createdAt: sql`now()`,
+        },
+      });
+    await endClaim({ appId: input.appId, key: input.idempotencyKey }, end, tx);
+  });
 }

@@ -8,16 +8,22 @@
  *      busca exato.
  *   3. Resolve token plaintext (envelope decryption).
  *   4. Traduz payload normalizado → payload Meta.
- *   5. Chama Meta (10s timeout via undici).
- *   6. Persiste OutboundJob (sent ou failed) com payload redacted.
- *   7. Retorna resultado canônico.
+ *   5. Claims the Idempotency-Key: from here on, nobody else sends under it.
+ *   6. Chama Meta (10s timeout via undici).
+ *   7. Persiste OutboundJob (sent ou failed) com payload redacted, and settles
+ *      the key in the same transaction: the answer, free, or unknown.
+ *   8. Retorna resultado canônico.
  */
 
 import { getMetaOAuthClient } from "@/integration/meta-client.js";
-import { errors } from "@/lib/errors.js";
-import { redact } from "@/lib/logger.js";
+import { errors, isAppError } from "@/lib/errors.js";
+import { logger, redact } from "@/lib/logger.js";
+import { sendOutcomeUnknownTotal } from "@/lib/metrics.js";
+import { uuidv7 } from "@/lib/uuid.js";
 import { sealOutboundJobSecrets } from "@/lib/job-seal.js";
 import { findIgConnectionById, listIgsByTenant } from "@/modules/ig/repository.js";
+import { endClaim, type ClaimEnd } from "@/modules/idempotency/repository.js";
+import { claimKey, TTL_MS, type Claim } from "@/modules/idempotency/service.js";
 import { findPhoneByMetaId, listPhoneNumbersByWaba } from "@/modules/phone-numbers/repository.js";
 import { findTenantById } from "@/modules/tenants/repository.js";
 import { listWabasByTenant } from "@/modules/wabas/repository.js";
@@ -25,7 +31,7 @@ import { resolveActiveWabaToken } from "@/modules/wabas/token-resolver.js";
 
 import { getOutboundQueue, type OutboundJobPayload } from "@/lib/queues.js";
 
-import { findOutboundJob, insertOutboundJob, insertQueuedJob } from "./repository.js";
+import { findOutboundJob, insertQueuedJob, settleSend, updateJobStatus } from "./repository.js";
 import type {
   EnqueueMessageBody,
   JobStatusResponse,
@@ -144,13 +150,28 @@ function buildInstagramPayload(body: SendMessageBody): Record<string, unknown> {
   };
 }
 
+/** The errors of a call to Meta that prove that the message was not sent (`metaSend`). */
+const NOT_SENT: ReadonlySet<string> = new Set(["META_REJECTED", "META_UNAVAILABLE"]);
+
+/** What a claimed key gives back: the answer, and whether it is of an earlier request. */
+export interface Answered<T> {
+  answer: T;
+  replayed: boolean;
+}
+
+/** The key could not be settled. It stays claimed, so nothing is sent again under it. */
+function logUnsettled(err: unknown, claim: Claim, what: string): void {
+  logger().error({ err, app_id: claim.appId, idempotency_key: claim.key }, what);
+}
+
 export async function sendMessage(input: {
-  appId: string;
   tenantId: string;
-  idempotencyKey: string;
+  claim: Claim;
   body: SendMessageBody;
-}): Promise<SendMessageResponse> {
-  const tenant = await findTenantById(input.appId, input.tenantId);
+}): Promise<Answered<SendMessageResponse>> {
+  const { claim } = input;
+  const { appId, key: idempotencyKey } = claim;
+  const tenant = await findTenantById(appId, input.tenantId);
   if (!tenant) throw errors.notFound("tenant", input.tenantId);
   if (tenant.deletedAt !== null || tenant.status !== "active") {
     throw errors.conflict("tenant inactive", { tenantId: input.tenantId });
@@ -158,8 +179,8 @@ export async function sendMessage(input: {
 
   const sender =
     input.body.channel === "whatsapp"
-      ? await resolveWhatsAppSender(input.appId, input.tenantId, input.body.from)
-      : await resolveInstagramSender(input.appId, input.tenantId, input.body.from);
+      ? await resolveWhatsAppSender(appId, input.tenantId, input.body.from)
+      : await resolveInstagramSender(appId, input.tenantId, input.body.from);
 
   // Token: WABA tem resolver pronto. IG ainda não tem dedicado — para V1 falha.
   if (sender.channel === "instagram") {
@@ -176,6 +197,31 @@ export async function sendMessage(input: {
   // Para audit: payload com PII redacted (NUNCA o conteúdo cru).
   const auditPayload = redact(input.body) as Record<string, unknown>;
 
+  // Everything that can fail without Meta has passed. From this statement on,
+  // a process that dies leaves the key claimed.
+  const earlier = await claimKey(claim);
+  if (earlier) return { answer: earlier.body as SendMessageResponse, replayed: true };
+
+  const id = uuidv7();
+  const settle = (
+    how: Pick<Parameters<typeof settleSend>[0], "status" | "providerMessageId" | "lastError">,
+    end: ClaimEnd,
+  ) =>
+    settleSend(
+      {
+        id,
+        tenantId: input.tenantId,
+        appId,
+        idempotencyKey,
+        channel: sender.channel,
+        payloadJson: auditPayload,
+        attempts: 1,
+        completedAt: new Date(),
+        ...how,
+      },
+      end,
+    ).catch((err: unknown) => logUnsettled(err, claim, "sending ended but was not recorded"));
+
   let providerMessageId: string;
   try {
     const result =
@@ -184,66 +230,104 @@ export async function sendMessage(input: {
         : await meta.sendInstagramMessage(sender.metaSenderId, token.accessToken, metaBody);
     providerMessageId = result.provider_message_id;
   } catch (err) {
-    // Persiste como failed e propaga o erro.
-    await insertOutboundJob({
-      tenantId: input.tenantId,
-      appId: input.appId,
-      idempotencyKey: input.idempotencyKey,
-      channel: sender.channel,
-      payloadJson: auditPayload,
-      status: "failed",
-      attempts: 1,
-      providerMessageId: null,
-      lastError: err instanceof Error ? err.message : String(err),
-      completedAt: new Date(),
-    });
-    throw err;
+    const message = err instanceof Error ? err.message : String(err);
+    if (isAppError(err) && NOT_SENT.has(err.code)) {
+      await settle(
+        { status: "failed", providerMessageId: null, lastError: message },
+        { kind: "free" },
+      );
+      throw err;
+    }
+    sendOutcomeUnknownTotal.inc();
+    const unknown =
+      isAppError(err) && err.code === "SEND_OUTCOME_UNKNOWN" ? err : errors.sendOutcomeUnknown(err);
+    await settle(
+      {
+        status: "failed",
+        providerMessageId: null,
+        lastError: `${unknown.code}: ${unknown.message}`,
+      },
+      { kind: "unknown" },
+    );
+    throw unknown;
   }
 
-  const job = await insertOutboundJob({
-    tenantId: input.tenantId,
-    appId: input.appId,
-    idempotencyKey: input.idempotencyKey,
-    channel: sender.channel,
-    payloadJson: auditPayload,
-    status: "sent",
-    attempts: 1,
-    providerMessageId,
-    lastError: null,
-    completedAt: new Date(),
-  });
-
-  return {
-    message_id: job.id,
+  const answer: SendMessageResponse = {
+    message_id: id,
     provider_message_id: providerMessageId,
     channel: sender.channel,
     status: "sent",
   };
+  // Meta took it: that is the answer even if it cannot be recorded.
+  await settle(
+    { status: "sent", providerMessageId, lastError: null },
+    { kind: "completed", status: 200, body: answer, ttlMs: TTL_MS },
+  );
+  return { answer, replayed: false };
 }
 
 // ---------------------------------------------------------------------------
 // Async (queue)
 // ---------------------------------------------------------------------------
 
+type QueuedAnswer = { job_id: string; status: "queued" };
+
 export async function enqueueMessage(input: {
-  appId: string;
   tenantId: string;
-  idempotencyKey: string;
+  claim: Claim;
   body: EnqueueMessageBody;
-}): Promise<{ job_id: string; status: "queued" }> {
-  const tenant = await findTenantById(input.appId, input.tenantId);
+}): Promise<Answered<QueuedAnswer>> {
+  const { claim } = input;
+  const tenant = await findTenantById(claim.appId, input.tenantId);
   if (!tenant) throw errors.notFound("tenant", input.tenantId);
   if (tenant.deletedAt !== null || tenant.status !== "active") {
     throw errors.conflict("tenant inactive", { tenantId: input.tenantId });
   }
+
+  const earlier = await claimKey(claim);
+  if (earlier) return { answer: earlier.body as QueuedAnswer, replayed: true };
+
+  const queuePayload = await prepareJob(input).catch(async (err: unknown) => {
+    // Nothing is in the queue: the key is free.
+    await endClaim(claim, { kind: "free" }).catch((e: unknown) =>
+      logUnsettled(e, claim, "job was not queued and its key was not freed"),
+    );
+    throw err;
+  });
+
+  // jobId = OutboundJob.id (UUIDv7) — duplicate add é no-op no BullMQ.
+  try {
+    await getOutboundQueue().add("send", queuePayload, { jobId: queuePayload.job_id });
+  } catch (err) {
+    // The queue may have it all the same, and then the worker sends it.
+    await endClaim(claim, { kind: "unknown" }).catch((e: unknown) =>
+      logUnsettled(e, claim, "job may be queued and its key was not settled"),
+    );
+    throw errors.sendOutcomeUnknown(err, { reason: "queue_failed" });
+  }
+
+  const answer: QueuedAnswer = { job_id: queuePayload.job_id, status: "queued" };
+  await endClaim(claim, { kind: "completed", status: 202, body: answer, ttlMs: TTL_MS }).catch(
+    (err: unknown) => logUnsettled(err, claim, "job is queued and its key was not settled"),
+  );
+  return { answer, replayed: false };
+}
+
+/** Records the job and seals what the worker needs. Nothing of it is in the queue yet. */
+async function prepareJob(input: {
+  tenantId: string;
+  claim: Claim;
+  body: EnqueueMessageBody;
+}): Promise<OutboundJobPayload> {
+  const { appId, key: idempotencyKey } = input.claim;
 
   // Audit-friendly payload (PII redacted) na coluna payload_json.
   const auditPayload = redact(input.body) as Record<string, unknown>;
 
   const job = await insertQueuedJob({
     tenantId: input.tenantId,
-    appId: input.appId,
-    idempotencyKey: input.idempotencyKey,
+    appId,
+    idempotencyKey,
     channel: input.body.channel,
     payloadJson: auditPayload,
   });
@@ -256,29 +340,31 @@ export async function enqueueMessage(input: {
   // wrapper de enqueue) — só passamos o que o worker vai reenviar à Meta.
   const { callback_url: _cbUrl, callback_secret: cbSecret, ...rawRequestBody } = input.body;
   const sealed = await sealOutboundJobSecrets({
-    appId: input.appId,
+    appId,
     tenantId: input.tenantId,
     jobId: job.id,
     secrets: {
       request_body: rawRequestBody as Record<string, unknown>,
       ...(cbSecret !== undefined ? { callback_secret: cbSecret } : {}),
     },
+  }).catch(async (err: unknown) => {
+    await updateJobStatus(job.id, {
+      status: "failed",
+      lastError: "INTERNAL: job was not queued",
+      completedAt: new Date(),
+    });
+    throw err;
   });
 
-  const queuePayload: OutboundJobPayload = {
+  return {
     job_id: job.id,
-    app_id: input.appId,
+    app_id: appId,
     tenant_id: input.tenantId,
-    idempotency_key: input.idempotencyKey,
+    idempotency_key: idempotencyKey,
     channel: input.body.channel,
     sealed_secrets: sealed,
     callback_url: input.body.callback_url,
   };
-
-  // jobId = OutboundJob.id (UUIDv7) — duplicate add é no-op no BullMQ.
-  await getOutboundQueue().add("send", queuePayload, { jobId: job.id });
-
-  return { job_id: job.id, status: "queued" };
 }
 
 export async function getJobStatus(appId: string, jobId: string): Promise<JobStatusResponse> {
@@ -335,7 +421,14 @@ export async function getMessage(appId: string, messageId: string): Promise<Mess
     message_id: job.id,
     provider_message_id: job.providerMessageId,
     status: mapJobStatusToPublic(job.status),
-    error: job.lastError ? { code: "META_REJECTED", message: job.lastError } : null,
+    error: job.lastError
+      ? {
+          code: job.lastError.startsWith("SEND_OUTCOME_UNKNOWN")
+            ? "SEND_OUTCOME_UNKNOWN"
+            : "META_REJECTED",
+          message: job.lastError,
+        }
+      : null,
     sent_at: job.completedAt?.toISOString() ?? null,
   };
 }

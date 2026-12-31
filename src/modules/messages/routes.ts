@@ -1,6 +1,7 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 
 import { errors } from "@/lib/errors.js";
+import type { Claim } from "@/modules/idempotency/service.js";
 
 import {
   enqueueMessageBodySchema,
@@ -11,6 +12,12 @@ import {
 } from "./schemas.js";
 import { enqueueMessage, getJobStatus, getMessage, sendMessage } from "./service.js";
 
+function claimOf(req: FastifyRequest): Claim {
+  // Defesa em profundidade — plugin já garante.
+  if (!req.idempotencyClaim) throw errors.internal("idempotency claim missing after middleware");
+  return req.idempotencyClaim;
+}
+
 export async function messagesRoutes(app: FastifyInstance): Promise<void> {
   app.post(
     "/v1/messages",
@@ -18,28 +25,22 @@ export async function messagesRoutes(app: FastifyInstance): Promise<void> {
       preHandler: [
         app.requireAuth({ scopes: ["messages:write"] }),
         app.requireRateLimit(),
-        app.requireIdempotency(),
+        app.requireIdempotency({ claims: true }),
       ],
     },
-    async (req) => {
+    async (req, reply) => {
       const headers = tenantHeaderSchema.parse({
         "x-tenant-id": req.headers["x-tenant-id"],
       });
       const body = sendMessageBodySchema.parse(req.body);
 
-      // idempotency-key foi validada pelo plugin; recuperamos para audit.
-      const idemKey = req.headers["idempotency-key"];
-      if (typeof idemKey !== "string") {
-        // Defesa em profundidade — plugin já garante.
-        throw errors.internal("idempotency-key missing after middleware");
-      }
-
-      return sendMessage({
-        appId: req.auth!.appId,
+      const { answer, replayed } = await sendMessage({
         tenantId: headers["x-tenant-id"],
-        idempotencyKey: idemKey,
+        claim: claimOf(req),
         body,
       });
+      if (replayed) void reply.header("idempotent-replay", "true");
+      return answer;
     },
   );
 
@@ -50,7 +51,7 @@ export async function messagesRoutes(app: FastifyInstance): Promise<void> {
       preHandler: [
         app.requireAuth({ scopes: ["messages:write"] }),
         app.requireRateLimit(),
-        app.requireIdempotency(),
+        app.requireIdempotency({ claims: true }),
       ],
     },
     async (req, reply) => {
@@ -58,17 +59,13 @@ export async function messagesRoutes(app: FastifyInstance): Promise<void> {
         "x-tenant-id": req.headers["x-tenant-id"],
       });
       const body = enqueueMessageBodySchema.parse(req.body);
-      const idemKey = req.headers["idempotency-key"];
-      if (typeof idemKey !== "string") {
-        throw errors.internal("idempotency-key missing after middleware");
-      }
-      const result = await enqueueMessage({
-        appId: req.auth!.appId,
+      const { answer, replayed } = await enqueueMessage({
         tenantId: headers["x-tenant-id"],
-        idempotencyKey: idemKey,
+        claim: claimOf(req),
         body,
       });
-      return reply.status(202).send(result);
+      if (replayed) void reply.header("idempotent-replay", "true");
+      return reply.status(202).send(answer);
     },
   );
 

@@ -131,5 +131,9 @@ export async function errorHandler(
     `request failed: ${mapped.body.error.message}`,
   );
 
+  if (mapped.body.error.code === "IDEMPOTENCY_IN_PROGRESS") {
+    void reply.header("retry-after", String(mapped.body.error.details?.retry_after_seconds));
+  }
+
   await reply.status(mapped.status).send(mapped.body);
 }

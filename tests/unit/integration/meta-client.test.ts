@@ -362,3 +362,102 @@ describe("UndiciMetaOAuthClient.discoverWaba — por waba_id (ES/COEX)", () => {
     );
   });
 });
+
+// ---------------------------------------------------------------------------
+// What an error of a sending says of the message. The key of the message is
+// freed by the first two answers only (src/modules/messages/service.ts).
+// ---------------------------------------------------------------------------
+
+describe("sendWhatsAppMessage — what is known of the message", () => {
+  const send = async () => {
+    const { getMetaOAuthClient } = await import("@/integration/meta-client.js");
+    return getMetaOAuthClient().sendWhatsAppMessage("phone-1", TOKEN, { to: "x" });
+  };
+  const failed = (code: string, syscall?: string) =>
+    Object.assign(new Error(code), { code, syscall });
+  const answers = (statusCode: number, body: unknown) =>
+    undiciState.request.mockResolvedValueOnce({
+      statusCode,
+      body: {
+        json: async () => {
+          if (body === undefined) throw new Error("not json");
+          return body;
+        },
+      },
+    });
+  const metaError = (code: number) => ({ error: { message: "m", code } });
+
+  it("sent: the id Meta gave", async () => {
+    answers(200, { messages: [{ id: "wamid.1" }] });
+    await expect(send()).resolves.toEqual({ provider_message_id: "wamid.1" });
+  });
+
+  it.each([
+    ["refused connection", failed("ECONNREFUSED", "connect")],
+    ["no route", failed("EHOSTUNREACH", "connect")],
+    ["connection timed out by the system", failed("ETIMEDOUT", "connect")],
+    ["connection timed out by the client", failed("UND_ERR_CONNECT_TIMEOUT")],
+    ["no such name", failed("ENOTFOUND", "getaddrinfo")],
+    ["name service away", failed("EAI_AGAIN", "getaddrinfo")],
+    [
+      "every address refused",
+      new AggregateError([failed("ECONNREFUSED", "connect"), failed("ENETUNREACH", "connect")]),
+    ],
+  ])("%s: META_UNAVAILABLE, nothing left", async (_name, err) => {
+    undiciState.request.mockRejectedValueOnce(err);
+    await expect(send()).rejects.toMatchObject({ code: "META_UNAVAILABLE" });
+  });
+
+  it.each([
+    ["no answer in time", failed("UND_ERR_HEADERS_TIMEOUT")],
+    ["connection closed", failed("UND_ERR_SOCKET")],
+    ["connection reset", failed("ECONNRESET", "read")],
+    ["a connected socket that timed out", failed("ETIMEDOUT", "read")],
+    ["one address connected", new AggregateError([failed("ECONNREFUSED", "connect"), failed("x")])],
+    ["an error with nothing to read", new AggregateError([])],
+    ["something that is not an error", "broke"],
+  ])("%s: SEND_OUTCOME_UNKNOWN", async (_name, err) => {
+    undiciState.request.mockRejectedValueOnce(err);
+    await expect(send()).rejects.toMatchObject({ code: "SEND_OUTCOME_UNKNOWN" });
+  });
+
+  it.each([
+    [400, 131009],
+    [400, 100],
+    [401, 190],
+    [403, 368],
+    [429, 130429],
+    [400, 80007],
+    [400, 131056],
+  ])("Meta refuses with %i and code %i: META_REJECTED", async (status, code) => {
+    answers(status, metaError(code));
+    await expect(send()).rejects.toMatchObject({
+      code: "META_REJECTED",
+      details: { meta_status: status, meta_code: code },
+    });
+  });
+
+  it.each([
+    ["500", 500, metaError(131000)],
+    ["503 with the code of a rate limit", 503, metaError(130429)],
+    ["400 with Meta's own failure", 400, metaError(131000)],
+    ["400 with 'possible server error'", 400, metaError(1)],
+    ["400 that is not Meta's error", 400, { message: "bad gateway" }],
+    ["404 that is not JSON", 404, undefined],
+    ["408", 408, metaError(100)],
+    ["a redirect", 302, undefined],
+    ["200 cut in the middle", 200, undefined],
+    ["200 with no id", 200, {}],
+  ])("%s: SEND_OUTCOME_UNKNOWN", async (_name, status, body) => {
+    answers(status, body);
+    await expect(send()).rejects.toMatchObject({ code: "SEND_OUTCOME_UNKNOWN" });
+  });
+
+  it("another POST to Meta keeps its errors", async () => {
+    const { getMetaOAuthClient } = await import("@/integration/meta-client.js");
+    undiciState.request.mockRejectedValueOnce(failed("UND_ERR_HEADERS_TIMEOUT"));
+    await expect(
+      getMetaOAuthClient().updatePhoneNumberProfile("phone-1", TOKEN, {}),
+    ).rejects.toMatchObject({ code: "META_UNAVAILABLE" });
+  });
+});
