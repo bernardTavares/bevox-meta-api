@@ -1,4 +1,4 @@
-# 6 alertas pro bevox-meta-api (P1 critical, P2 warning, P3 info).
+# 7 alertas pro bevox-meta-api (P1 critical, P2 warning, P3 info).
 # Alertmanager rotea conforme severity label.
 ---
 apiVersion: monitoring.coreos.com/v1
@@ -26,6 +26,14 @@ spec:
           labels: { severity: critical, priority: P1 }
           annotations:
             summary: "HTTP 5xx > 5% por 10min"
+
+        # Um envio sem fim conhecido é respondido 409, fora do alerta de 5xx.
+        - alert: MetaApiSendOutcomeUnknown
+          expr: sum(increase(bevox_meta_api_send_outcome_unknown_total[10m])) > 3
+          for: 5m
+          labels: { severity: warning, priority: P2 }
+          annotations:
+            summary: "Envios sem confirmação da Meta: mensagens que podem ter saído ou não"
 
         - alert: MetaApiMetaLatencyP99
           expr: |

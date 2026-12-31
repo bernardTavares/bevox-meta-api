@@ -575,6 +575,8 @@ export interface components {
           | "NOT_FOUND"
           | "CONFLICT"
           | "IDEMPOTENCY_CONFLICT"
+          | "IDEMPOTENCY_IN_PROGRESS"
+          | "SEND_OUTCOME_UNKNOWN"
           | "RATE_LIMITED"
           | "META_UNAVAILABLE"
           | "META_REJECTED"
@@ -909,6 +911,27 @@ export interface components {
         "application/json": components["schemas"]["Error"];
       };
     };
+    /**
+     * @description `IDEMPOTENCY_IN_PROGRESS`: outra request com esta key ainda corre; perguntar de novo depois
+     *     de `Retry-After` devolve como ela terminou.
+     *
+     *     `SEND_OUTCOME_UNKNOWN`: a mensagem pode ter saído e não há como saber (sem resposta da Meta
+     *     a tempo, conexão perdida, 5xx da Meta, processo morto). Também é a resposta da própria
+     *     request em que isso aconteceu. Nunca é enviada de novo com esta key; reenviar exige uma key
+     *     nova e a decisão de quem aceita uma possível cópia.
+     *
+     *     `CONFLICT`: tenant inativo ou sem canal ativo; nada foi enviado.
+     */
+    SendNotSettled: {
+      headers: {
+        /** @description Segundos. Só com `IDEMPOTENCY_IN_PROGRESS`. */
+        "Retry-After"?: number;
+        [name: string]: unknown;
+      };
+      content: {
+        "application/json": components["schemas"]["Error"];
+      };
+    };
     /** @description Too Many Requests */
     RateLimited: {
       headers: {
@@ -925,7 +948,12 @@ export interface components {
   parameters: {
     /**
      * @description Chave única por operação lógica. Mesmo key + mesmo body em janela 24h retorna
-     *     resposta cacheada. Mesmo key + body diferente retorna 422. Ver MA-006.
+     *     resposta cacheada (header `idempotent-replay: true`). Mesmo key + body diferente retorna
+     *     422. Ver MA-006.
+     *
+     *     Em `/v1/messages` e `/v1/messages/async` a key é gravada antes do envio, e uma key entrega
+     *     no máximo uma mensagem: enquanto a primeira request corre, 409 `IDEMPOTENCY_IN_PROGRESS`;
+     *     se não se sabe se a mensagem saiu, 409 `SEND_OUTCOME_UNKNOWN` por 30 dias.
      */
     IdempotencyKey: string;
     /** @description ID do tenant scoped pela request. */
@@ -970,7 +998,12 @@ export interface operations {
       header: {
         /**
          * @description Chave única por operação lógica. Mesmo key + mesmo body em janela 24h retorna
-         *     resposta cacheada. Mesmo key + body diferente retorna 422. Ver MA-006.
+         *     resposta cacheada (header `idempotent-replay: true`). Mesmo key + body diferente retorna
+         *     422. Ver MA-006.
+         *
+         *     Em `/v1/messages` e `/v1/messages/async` a key é gravada antes do envio, e uma key entrega
+         *     no máximo uma mensagem: enquanto a primeira request corre, 409 `IDEMPOTENCY_IN_PROGRESS`;
+         *     se não se sabe se a mensagem saiu, 409 `SEND_OUTCOME_UNKNOWN` por 30 dias.
          */
         "Idempotency-Key": components["parameters"]["IdempotencyKey"];
       };
@@ -1027,7 +1060,12 @@ export interface operations {
       header: {
         /**
          * @description Chave única por operação lógica. Mesmo key + mesmo body em janela 24h retorna
-         *     resposta cacheada. Mesmo key + body diferente retorna 422. Ver MA-006.
+         *     resposta cacheada (header `idempotent-replay: true`). Mesmo key + body diferente retorna
+         *     422. Ver MA-006.
+         *
+         *     Em `/v1/messages` e `/v1/messages/async` a key é gravada antes do envio, e uma key entrega
+         *     no máximo uma mensagem: enquanto a primeira request corre, 409 `IDEMPOTENCY_IN_PROGRESS`;
+         *     se não se sabe se a mensagem saiu, 409 `SEND_OUTCOME_UNKNOWN` por 30 dias.
          */
         "Idempotency-Key": components["parameters"]["IdempotencyKey"];
       };
@@ -1062,7 +1100,12 @@ export interface operations {
       header: {
         /**
          * @description Chave única por operação lógica. Mesmo key + mesmo body em janela 24h retorna
-         *     resposta cacheada. Mesmo key + body diferente retorna 422. Ver MA-006.
+         *     resposta cacheada (header `idempotent-replay: true`). Mesmo key + body diferente retorna
+         *     422. Ver MA-006.
+         *
+         *     Em `/v1/messages` e `/v1/messages/async` a key é gravada antes do envio, e uma key entrega
+         *     no máximo uma mensagem: enquanto a primeira request corre, 409 `IDEMPOTENCY_IN_PROGRESS`;
+         *     se não se sabe se a mensagem saiu, 409 `SEND_OUTCOME_UNKNOWN` por 30 dias.
          */
         "Idempotency-Key": components["parameters"]["IdempotencyKey"];
       };
@@ -1094,7 +1137,12 @@ export interface operations {
       header: {
         /**
          * @description Chave única por operação lógica. Mesmo key + mesmo body em janela 24h retorna
-         *     resposta cacheada. Mesmo key + body diferente retorna 422. Ver MA-006.
+         *     resposta cacheada (header `idempotent-replay: true`). Mesmo key + body diferente retorna
+         *     422. Ver MA-006.
+         *
+         *     Em `/v1/messages` e `/v1/messages/async` a key é gravada antes do envio, e uma key entrega
+         *     no máximo uma mensagem: enquanto a primeira request corre, 409 `IDEMPOTENCY_IN_PROGRESS`;
+         *     se não se sabe se a mensagem saiu, 409 `SEND_OUTCOME_UNKNOWN` por 30 dias.
          */
         "Idempotency-Key": components["parameters"]["IdempotencyKey"];
       };
@@ -1142,7 +1190,12 @@ export interface operations {
       header: {
         /**
          * @description Chave única por operação lógica. Mesmo key + mesmo body em janela 24h retorna
-         *     resposta cacheada. Mesmo key + body diferente retorna 422. Ver MA-006.
+         *     resposta cacheada (header `idempotent-replay: true`). Mesmo key + body diferente retorna
+         *     422. Ver MA-006.
+         *
+         *     Em `/v1/messages` e `/v1/messages/async` a key é gravada antes do envio, e uma key entrega
+         *     no máximo uma mensagem: enquanto a primeira request corre, 409 `IDEMPOTENCY_IN_PROGRESS`;
+         *     se não se sabe se a mensagem saiu, 409 `SEND_OUTCOME_UNKNOWN` por 30 dias.
          */
         "Idempotency-Key": components["parameters"]["IdempotencyKey"];
       };
@@ -1236,7 +1289,12 @@ export interface operations {
       header: {
         /**
          * @description Chave única por operação lógica. Mesmo key + mesmo body em janela 24h retorna
-         *     resposta cacheada. Mesmo key + body diferente retorna 422. Ver MA-006.
+         *     resposta cacheada (header `idempotent-replay: true`). Mesmo key + body diferente retorna
+         *     422. Ver MA-006.
+         *
+         *     Em `/v1/messages` e `/v1/messages/async` a key é gravada antes do envio, e uma key entrega
+         *     no máximo uma mensagem: enquanto a primeira request corre, 409 `IDEMPOTENCY_IN_PROGRESS`;
+         *     se não se sabe se a mensagem saiu, 409 `SEND_OUTCOME_UNKNOWN` por 30 dias.
          */
         "Idempotency-Key": components["parameters"]["IdempotencyKey"];
       };
@@ -1288,7 +1346,12 @@ export interface operations {
       header: {
         /**
          * @description Chave única por operação lógica. Mesmo key + mesmo body em janela 24h retorna
-         *     resposta cacheada. Mesmo key + body diferente retorna 422. Ver MA-006.
+         *     resposta cacheada (header `idempotent-replay: true`). Mesmo key + body diferente retorna
+         *     422. Ver MA-006.
+         *
+         *     Em `/v1/messages` e `/v1/messages/async` a key é gravada antes do envio, e uma key entrega
+         *     no máximo uma mensagem: enquanto a primeira request corre, 409 `IDEMPOTENCY_IN_PROGRESS`;
+         *     se não se sabe se a mensagem saiu, 409 `SEND_OUTCOME_UNKNOWN` por 30 dias.
          */
         "Idempotency-Key": components["parameters"]["IdempotencyKey"];
       };
@@ -1322,7 +1385,12 @@ export interface operations {
       header: {
         /**
          * @description Chave única por operação lógica. Mesmo key + mesmo body em janela 24h retorna
-         *     resposta cacheada. Mesmo key + body diferente retorna 422. Ver MA-006.
+         *     resposta cacheada (header `idempotent-replay: true`). Mesmo key + body diferente retorna
+         *     422. Ver MA-006.
+         *
+         *     Em `/v1/messages` e `/v1/messages/async` a key é gravada antes do envio, e uma key entrega
+         *     no máximo uma mensagem: enquanto a primeira request corre, 409 `IDEMPOTENCY_IN_PROGRESS`;
+         *     se não se sabe se a mensagem saiu, 409 `SEND_OUTCOME_UNKNOWN` por 30 dias.
          */
         "Idempotency-Key": components["parameters"]["IdempotencyKey"];
       };
@@ -1420,7 +1488,12 @@ export interface operations {
       header: {
         /**
          * @description Chave única por operação lógica. Mesmo key + mesmo body em janela 24h retorna
-         *     resposta cacheada. Mesmo key + body diferente retorna 422. Ver MA-006.
+         *     resposta cacheada (header `idempotent-replay: true`). Mesmo key + body diferente retorna
+         *     422. Ver MA-006.
+         *
+         *     Em `/v1/messages` e `/v1/messages/async` a key é gravada antes do envio, e uma key entrega
+         *     no máximo uma mensagem: enquanto a primeira request corre, 409 `IDEMPOTENCY_IN_PROGRESS`;
+         *     se não se sabe se a mensagem saiu, 409 `SEND_OUTCOME_UNKNOWN` por 30 dias.
          */
         "Idempotency-Key": components["parameters"]["IdempotencyKey"];
       };
@@ -1474,7 +1547,12 @@ export interface operations {
       header: {
         /**
          * @description Chave única por operação lógica. Mesmo key + mesmo body em janela 24h retorna
-         *     resposta cacheada. Mesmo key + body diferente retorna 422. Ver MA-006.
+         *     resposta cacheada (header `idempotent-replay: true`). Mesmo key + body diferente retorna
+         *     422. Ver MA-006.
+         *
+         *     Em `/v1/messages` e `/v1/messages/async` a key é gravada antes do envio, e uma key entrega
+         *     no máximo uma mensagem: enquanto a primeira request corre, 409 `IDEMPOTENCY_IN_PROGRESS`;
+         *     se não se sabe se a mensagem saiu, 409 `SEND_OUTCOME_UNKNOWN` por 30 dias.
          */
         "Idempotency-Key": components["parameters"]["IdempotencyKey"];
       };
@@ -1533,7 +1611,12 @@ export interface operations {
       header: {
         /**
          * @description Chave única por operação lógica. Mesmo key + mesmo body em janela 24h retorna
-         *     resposta cacheada. Mesmo key + body diferente retorna 422. Ver MA-006.
+         *     resposta cacheada (header `idempotent-replay: true`). Mesmo key + body diferente retorna
+         *     422. Ver MA-006.
+         *
+         *     Em `/v1/messages` e `/v1/messages/async` a key é gravada antes do envio, e uma key entrega
+         *     no máximo uma mensagem: enquanto a primeira request corre, 409 `IDEMPOTENCY_IN_PROGRESS`;
+         *     se não se sabe se a mensagem saiu, 409 `SEND_OUTCOME_UNKNOWN` por 30 dias.
          */
         "Idempotency-Key": components["parameters"]["IdempotencyKey"];
       };
@@ -1562,7 +1645,12 @@ export interface operations {
       header: {
         /**
          * @description Chave única por operação lógica. Mesmo key + mesmo body em janela 24h retorna
-         *     resposta cacheada. Mesmo key + body diferente retorna 422. Ver MA-006.
+         *     resposta cacheada (header `idempotent-replay: true`). Mesmo key + body diferente retorna
+         *     422. Ver MA-006.
+         *
+         *     Em `/v1/messages` e `/v1/messages/async` a key é gravada antes do envio, e uma key entrega
+         *     no máximo uma mensagem: enquanto a primeira request corre, 409 `IDEMPOTENCY_IN_PROGRESS`;
+         *     se não se sabe se a mensagem saiu, 409 `SEND_OUTCOME_UNKNOWN` por 30 dias.
          */
         "Idempotency-Key": components["parameters"]["IdempotencyKey"];
       };
@@ -1595,7 +1683,12 @@ export interface operations {
         "X-Tenant-Id": components["parameters"]["TenantId"];
         /**
          * @description Chave única por operação lógica. Mesmo key + mesmo body em janela 24h retorna
-         *     resposta cacheada. Mesmo key + body diferente retorna 422. Ver MA-006.
+         *     resposta cacheada (header `idempotent-replay: true`). Mesmo key + body diferente retorna
+         *     422. Ver MA-006.
+         *
+         *     Em `/v1/messages` e `/v1/messages/async` a key é gravada antes do envio, e uma key entrega
+         *     no máximo uma mensagem: enquanto a primeira request corre, 409 `IDEMPOTENCY_IN_PROGRESS`;
+         *     se não se sabe se a mensagem saiu, 409 `SEND_OUTCOME_UNKNOWN` por 30 dias.
          */
         "Idempotency-Key": components["parameters"]["IdempotencyKey"];
       };
@@ -1619,9 +1712,24 @@ export interface operations {
       };
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthorized"];
-      422: components["responses"]["IdempotencyConflict"];
+      409: components["responses"]["SendNotSettled"];
+      /**
+       * @description `META_REJECTED`: a Meta recusou a mensagem, nada foi enviado e a mesma key pode enviar.
+       *     `IDEMPOTENCY_CONFLICT`: mesma key com payload diferente.
+       */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["Error"];
+        };
+      };
       429: components["responses"]["RateLimited"];
-      /** @description Meta upstream error */
+      /**
+       * @description `META_UNAVAILABLE`: não houve conexão com a Meta (ou não há token ativo). Nada foi
+       *     enviado e a mesma key pode enviar.
+       */
       502: {
         headers: {
           [name: string]: unknown;
@@ -1640,7 +1748,12 @@ export interface operations {
         "X-Tenant-Id": components["parameters"]["TenantId"];
         /**
          * @description Chave única por operação lógica. Mesmo key + mesmo body em janela 24h retorna
-         *     resposta cacheada. Mesmo key + body diferente retorna 422. Ver MA-006.
+         *     resposta cacheada (header `idempotent-replay: true`). Mesmo key + body diferente retorna
+         *     422. Ver MA-006.
+         *
+         *     Em `/v1/messages` e `/v1/messages/async` a key é gravada antes do envio, e uma key entrega
+         *     no máximo uma mensagem: enquanto a primeira request corre, 409 `IDEMPOTENCY_IN_PROGRESS`;
+         *     se não se sabe se a mensagem saiu, 409 `SEND_OUTCOME_UNKNOWN` por 30 dias.
          */
         "Idempotency-Key": components["parameters"]["IdempotencyKey"];
       };
@@ -1672,6 +1785,8 @@ export interface operations {
           };
         };
       };
+      409: components["responses"]["SendNotSettled"];
+      422: components["responses"]["IdempotencyConflict"];
     };
   };
   getMessage: {
@@ -1752,7 +1867,12 @@ export interface operations {
       header: {
         /**
          * @description Chave única por operação lógica. Mesmo key + mesmo body em janela 24h retorna
-         *     resposta cacheada. Mesmo key + body diferente retorna 422. Ver MA-006.
+         *     resposta cacheada (header `idempotent-replay: true`). Mesmo key + body diferente retorna
+         *     422. Ver MA-006.
+         *
+         *     Em `/v1/messages` e `/v1/messages/async` a key é gravada antes do envio, e uma key entrega
+         *     no máximo uma mensagem: enquanto a primeira request corre, 409 `IDEMPOTENCY_IN_PROGRESS`;
+         *     se não se sabe se a mensagem saiu, 409 `SEND_OUTCOME_UNKNOWN` por 30 dias.
          */
         "Idempotency-Key": components["parameters"]["IdempotencyKey"];
       };
@@ -1785,7 +1905,12 @@ export interface operations {
       header: {
         /**
          * @description Chave única por operação lógica. Mesmo key + mesmo body em janela 24h retorna
-         *     resposta cacheada. Mesmo key + body diferente retorna 422. Ver MA-006.
+         *     resposta cacheada (header `idempotent-replay: true`). Mesmo key + body diferente retorna
+         *     422. Ver MA-006.
+         *
+         *     Em `/v1/messages` e `/v1/messages/async` a key é gravada antes do envio, e uma key entrega
+         *     no máximo uma mensagem: enquanto a primeira request corre, 409 `IDEMPOTENCY_IN_PROGRESS`;
+         *     se não se sabe se a mensagem saiu, 409 `SEND_OUTCOME_UNKNOWN` por 30 dias.
          */
         "Idempotency-Key": components["parameters"]["IdempotencyKey"];
       };
@@ -1907,7 +2032,12 @@ export interface operations {
       header: {
         /**
          * @description Chave única por operação lógica. Mesmo key + mesmo body em janela 24h retorna
-         *     resposta cacheada. Mesmo key + body diferente retorna 422. Ver MA-006.
+         *     resposta cacheada (header `idempotent-replay: true`). Mesmo key + body diferente retorna
+         *     422. Ver MA-006.
+         *
+         *     Em `/v1/messages` e `/v1/messages/async` a key é gravada antes do envio, e uma key entrega
+         *     no máximo uma mensagem: enquanto a primeira request corre, 409 `IDEMPOTENCY_IN_PROGRESS`;
+         *     se não se sabe se a mensagem saiu, 409 `SEND_OUTCOME_UNKNOWN` por 30 dias.
          */
         "Idempotency-Key": components["parameters"]["IdempotencyKey"];
       };
@@ -1943,7 +2073,12 @@ export interface operations {
       header: {
         /**
          * @description Chave única por operação lógica. Mesmo key + mesmo body em janela 24h retorna
-         *     resposta cacheada. Mesmo key + body diferente retorna 422. Ver MA-006.
+         *     resposta cacheada (header `idempotent-replay: true`). Mesmo key + body diferente retorna
+         *     422. Ver MA-006.
+         *
+         *     Em `/v1/messages` e `/v1/messages/async` a key é gravada antes do envio, e uma key entrega
+         *     no máximo uma mensagem: enquanto a primeira request corre, 409 `IDEMPOTENCY_IN_PROGRESS`;
+         *     se não se sabe se a mensagem saiu, 409 `SEND_OUTCOME_UNKNOWN` por 30 dias.
          */
         "Idempotency-Key": components["parameters"]["IdempotencyKey"];
       };
@@ -1981,7 +2116,12 @@ export interface operations {
       header: {
         /**
          * @description Chave única por operação lógica. Mesmo key + mesmo body em janela 24h retorna
-         *     resposta cacheada. Mesmo key + body diferente retorna 422. Ver MA-006.
+         *     resposta cacheada (header `idempotent-replay: true`). Mesmo key + body diferente retorna
+         *     422. Ver MA-006.
+         *
+         *     Em `/v1/messages` e `/v1/messages/async` a key é gravada antes do envio, e uma key entrega
+         *     no máximo uma mensagem: enquanto a primeira request corre, 409 `IDEMPOTENCY_IN_PROGRESS`;
+         *     se não se sabe se a mensagem saiu, 409 `SEND_OUTCOME_UNKNOWN` por 30 dias.
          */
         "Idempotency-Key": components["parameters"]["IdempotencyKey"];
       };
