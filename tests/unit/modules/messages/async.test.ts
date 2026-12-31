@@ -161,7 +161,7 @@ const msgRepo = vi.hoisted(() => ({
   insertQueuedJob: vi.fn(),
   findOutboundJob: vi.fn(),
   updateJobStatus: vi.fn(),
-  incrementAttempts: vi.fn(),
+  closeUnsentJob: vi.fn(),
 }));
 vi.mock("@/modules/messages/repository.js", () => msgRepo);
 
@@ -270,31 +270,46 @@ describe("POST /v1/messages/async", () => {
     expect(opts).toEqual({ jobId: body.job_id });
   });
 
-  it.each([
-    ["the job cannot be recorded: the key is free", 500, "INTERNAL", "free"],
-    [
-      "the queue fails: it may have the job, so the key is not free",
-      409,
-      "SEND_OUTCOME_UNKNOWN",
-      "unknown",
-    ],
-  ])("%s", async (_name, status, code, end) => {
-    if (end === "free") msgRepo.insertQueuedJob.mockRejectedValueOnce(new Error("database gone"));
-    else queueAdd.fn.mockRejectedValueOnce(new Error("redis gone"));
-    const res = await app.inject({
+  const queue = async (key: string) =>
+    app.inject({
       method: "POST",
       url: "/v1/messages/async",
       headers: {
         authorization: `Bearer ${await token("messages:write")}`,
         "x-tenant-id": TENANT_ID,
-        "idempotency-key": `async-${end}`,
+        "idempotency-key": key,
       },
       payload: { channel: "whatsapp", to: "5511", type: "text", content: { body: "x" } },
     });
-    expect(res.statusCode).toBe(status);
-    expect(res.json().error.code).toBe(code);
-    expect(idem.endClaimSpy).toHaveBeenCalledTimes(1);
-    expect(idem.endClaimSpy.mock.calls[0]![1]).toEqual({ kind: end });
+
+  it("the job cannot be recorded: 500 and the key is free", async () => {
+    msgRepo.insertQueuedJob.mockRejectedValueOnce(new Error("database gone"));
+    const res = await queue("async-unrecorded");
+    expect(res.statusCode).toBe(500);
+    expect(idem.endClaimSpy.mock.calls.map(([, end]) => end)).toEqual([{ kind: "free" }]);
+  });
+
+  it("the queue fails and no worker has the job: it ends, 500 and the key is free", async () => {
+    queueAdd.fn.mockRejectedValueOnce(new Error("redis gone"));
+    msgRepo.findOutboundJob.mockResolvedValueOnce({ completedAt: null });
+    msgRepo.closeUnsentJob.mockImplementationOnce(
+      async (_c: unknown, _id: string, why: string) => ({
+        taken: true,
+        job: { status: "failed", lastError: why },
+      }),
+    );
+    const res = await queue("async-unqueued");
+    expect(res.statusCode).toBe(500);
+    expect(idem.endClaimSpy.mock.calls.map(([, end]) => end)).toEqual([{ kind: "free" }]);
+  });
+
+  it("the queue fails and a worker has the job: it is queued", async () => {
+    queueAdd.fn.mockRejectedValueOnce(new Error("redis gone"));
+    msgRepo.findOutboundJob.mockResolvedValueOnce({ completedAt: null });
+    msgRepo.closeUnsentJob.mockResolvedValueOnce({ taken: false });
+    const res = await queue("async-taken");
+    expect(res.statusCode).toBe(202);
+    expect(idem.endClaimSpy.mock.calls[0]![1]).toMatchObject({ kind: "completed", status: 202 });
   });
 
   it("payload persistido na DB tem PII redacted", async () => {

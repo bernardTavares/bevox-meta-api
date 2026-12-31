@@ -3,13 +3,13 @@
  * Plaintext do payload NÃO entra aqui — só metadados redacted.
  */
 
-import { and, eq, sql } from "drizzle-orm";
+import { and, count, eq, inArray, isNull, lt, sql } from "drizzle-orm";
 
 import { outboundJobs, type OutboundJob } from "@db/schema/index.js";
 
 import { getDb } from "@/db/client.js";
 import { uuidv7 } from "@/lib/uuid.js";
-import { endClaim, type ClaimEnd } from "@/modules/idempotency/repository.js";
+import { claimRecord, endClaim, type ClaimEnd } from "@/modules/idempotency/repository.js";
 
 export interface CreateOutboundJobInput {
   id: string;
@@ -67,6 +67,7 @@ export async function findOutboundJob(appId: string, jobId: string): Promise<Out
   return rows[0] ?? null;
 }
 
+/** Changes a job that has not ended. One that has does not change: null. */
 export async function updateJobStatus(
   jobId: string,
   patch: {
@@ -85,16 +86,53 @@ export async function updateJobStatus(
   const [row] = await getDb()
     .update(outboundJobs)
     .set(setObj)
-    .where(eq(outboundJobs.id, jobId))
+    .where(and(eq(outboundJobs.id, jobId), isNull(outboundJobs.completedAt)))
     .returning();
   return row ?? null;
 }
 
-export async function incrementAttempts(jobId: string): Promise<void> {
-  await getDb()
+/** A run of the job begins. False when the job has ended, or is gone. */
+export async function beginJobRun(jobId: string): Promise<boolean> {
+  const rows = await getDb()
     .update(outboundJobs)
-    .set({ attempts: sql`${outboundJobs.attempts} + 1` })
-    .where(eq(outboundJobs.id, jobId));
+    .set({ status: "sending", attempts: sql`${outboundJobs.attempts} + 1` })
+    .where(and(eq(outboundJobs.id, jobId), isNull(outboundJobs.completedAt)))
+    .returning({ id: outboundJobs.id });
+  return rows.length === 1;
+}
+
+/**
+ * Takes the job's key and ends the job as not sent, both or neither. Not taken
+ * when a run has the key: that run, or what it left, says how the job ends.
+ */
+export async function closeUnsentJob(
+  claim: { appId: string; key: string; requestHash: string },
+  jobId: string,
+  error: string,
+): Promise<{ taken: false } | { taken: true; job: OutboundJob | null }> {
+  return getDb().transaction(async (tx) => {
+    if (!(await claimRecord(claim, tx))) return { taken: false };
+    const [job] = await tx
+      .update(outboundJobs)
+      .set({ status: "failed", lastError: error, completedAt: new Date() })
+      .where(and(eq(outboundJobs.id, jobId), isNull(outboundJobs.completedAt)))
+      .returning();
+    return { taken: true, job: job ?? null };
+  });
+}
+
+/** Jobs that should have ended long ago: no run of a job takes this long. */
+export async function countJobsNotEnded(olderThan: Date): Promise<number> {
+  const [row] = await getDb()
+    .select({ n: count() })
+    .from(outboundJobs)
+    .where(
+      and(
+        inArray(outboundJobs.status, ["queued", "sending"]),
+        lt(outboundJobs.createdAt, olderThan),
+      ),
+    );
+  return row?.n ?? 0;
 }
 
 /**

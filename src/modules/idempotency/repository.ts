@@ -47,7 +47,7 @@ export async function saveIdempotencyRecord(input: SaveIdempotencyInput): Promis
 }
 
 /** A connection or a transaction. */
-type Executor = Pick<Database, "insert" | "update" | "delete">;
+export type Executor = Pick<Database, "insert" | "update" | "delete">;
 
 /**
  * The status of a claim that has not ended well. Only answers from 200 to 299
@@ -70,11 +70,10 @@ const claimBody = (code: "IDEMPOTENCY_IN_PROGRESS" | "SEND_OUTCOME_UNKNOWN", mes
  * Records the key as in progress. True for exactly one caller: the primary key
  * decides. An expired record that the clean-up has not removed yet is replaced.
  */
-export async function claimRecord(claim: {
-  appId: string;
-  key: string;
-  requestHash: string;
-}): Promise<boolean> {
+export async function claimRecord(
+  claim: { appId: string; key: string; requestHash: string },
+  db: Executor = getDb(),
+): Promise<boolean> {
   const fresh = {
     requestHash: claim.requestHash,
     responseStatus: CLAIM_STATUS,
@@ -85,7 +84,7 @@ export async function claimRecord(claim: {
     createdAt: sql`now()`,
     expiresAt: UNSETTLED_KEPT,
   };
-  const rows = await getDb()
+  const rows = await db
     .insert(idempotencyRecords)
     .values({ appId: claim.appId, key: claim.key, ...fresh })
     .onConflictDoUpdate({

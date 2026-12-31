@@ -68,6 +68,26 @@ export const queueSize = new Gauge({
   registers: [registry],
 });
 
+export const outboundJobsEndedTotal = new Counter({
+  name: "bevox_meta_api_outbound_jobs_ended_total",
+  help: "Jobs de envio terminados, por fim",
+  labelNames: ["outcome"], // sent | failed | unknown
+  registers: [registry],
+});
+
+export const outboundJobsNotEnded = new Gauge({
+  name: "bevox_meta_api_outbound_jobs_not_ended",
+  help: "Jobs de envio criados há mais de uma hora que ainda não terminaram",
+  registers: [registry],
+});
+
+export const outboundCallbackTotal = new Counter({
+  name: "bevox_meta_api_outbound_callback_total",
+  help: "Callbacks de jobs de envio por outcome",
+  labelNames: ["outcome"], // delivered | failed (será repetido) | given_up
+  registers: [registry],
+});
+
 // ---------------------------------------------------------------------------
 // Webhook delivery
 // ---------------------------------------------------------------------------

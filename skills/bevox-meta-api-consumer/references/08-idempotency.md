@@ -81,7 +81,15 @@ Em `/v1/messages` e `/v1/messages/async` a key é gravada **antes** de a Meta se
 
 **Comportamento seu:** repita à vontade com a mesma key, é seguro. Em `SEND_OUTCOME_UNKNOWN` pare e mostre a dúvida a uma pessoa. Uma key nova envia de novo, e o cliente pode receber duas: só por decisão de quem viu a dúvida, nunca por uma máquina.
 
-No `async`, o mesmo código chega em `error.code` do callback, com `status: "failed"`.
+No `async`, todo job termina e o fim chega no callback, um por job:
+
+| `status` | `error.code` | O cliente recebeu? |
+|---|---|---|
+| `sent` | — | sim |
+| `failed` | `SEND_OUTCOME_UNKNOWN` | ninguém sabe |
+| `failed` | qualquer outro | não |
+
+O callback é repetido (até 5 vezes) enquanto você não responde 2xx. Trate-o como idempotente por `job_id`.
 
 ## Mensagens com timing crítico
 

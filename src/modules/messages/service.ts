@@ -31,6 +31,7 @@ import { resolveActiveWabaToken } from "@/modules/wabas/token-resolver.js";
 
 import { getOutboundQueue, type OutboundJobPayload } from "@/lib/queues.js";
 
+import { endJob } from "./job-end.js";
 import { findOutboundJob, insertQueuedJob, settleSend, updateJobStatus } from "./repository.js";
 import type {
   EnqueueMessageBody,
@@ -287,23 +288,25 @@ export async function enqueueMessage(input: {
   const earlier = await claimKey(claim);
   if (earlier) return { answer: earlier.body as QueuedAnswer, replayed: true };
 
-  const queuePayload = await prepareJob(input).catch(async (err: unknown) => {
-    // Nothing is in the queue: the key is free.
-    await endClaim(claim, { kind: "free" }).catch((e: unknown) =>
-      logUnsettled(e, claim, "job was not queued and its key was not freed"),
-    );
-    throw err;
-  });
+  const free = (err: unknown): Promise<never> =>
+    endClaim(claim, { kind: "free" })
+      .catch((e: unknown) => logUnsettled(e, claim, "job was not queued and its key was not freed"))
+      .then(() => {
+        throw err;
+      });
+
+  // Nothing is in the queue if this fails.
+  const queuePayload = await prepareJob(input).catch(free);
 
   // jobId = OutboundJob.id (UUIDv7) — duplicate add é no-op no BullMQ.
   try {
     await getOutboundQueue().add("send", queuePayload, { jobId: queuePayload.job_id });
   } catch (err) {
-    // The queue may have it all the same, and then the worker sends it.
-    await endClaim(claim, { kind: "unknown" }).catch((e: unknown) =>
-      logUnsettled(e, claim, "job may be queued and its key was not settled"),
-    );
-    throw errors.sendOutcomeUnknown(err, { reason: "queue_failed" });
+    // The queue may have it all the same. Ending the job settles it: either no
+    // worker will ever send it, or one already has it.
+    const why = "INTERNAL: the job was not queued";
+    const job = await endJob(claim.appId, queuePayload.job_id, why).catch(() => "running" as const);
+    if (job !== "running" && job?.lastError === why) await free(errors.internal(why, err));
   }
 
   const answer: QueuedAnswer = { job_id: queuePayload.job_id, status: "queued" };
@@ -364,6 +367,7 @@ async function prepareJob(input: {
     channel: input.body.channel,
     sealed_secrets: sealed,
     callback_url: input.body.callback_url,
+    claims: true,
   };
 }
 

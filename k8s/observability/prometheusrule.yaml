@@ -1,4 +1,4 @@
-# 7 alertas pro bevox-meta-api (P1 critical, P2 warning, P3 info).
+# 9 alertas pro bevox-meta-api (P1 critical, P2 warning, P3 info).
 # Alertmanager rotea conforme severity label.
 ---
 apiVersion: monitoring.coreos.com/v1
@@ -34,6 +34,20 @@ spec:
           labels: { severity: warning, priority: P2 }
           annotations:
             summary: "Envios sem confirmação da Meta: mensagens que podem ter saído ou não"
+
+        - alert: MetaApiOutboundCallbackGivenUp
+          expr: increase(bevox_meta_api_outbound_callback_total{outcome="given_up"}[10m]) > 0
+          for: 1m
+          labels: { severity: warning, priority: P2 }
+          annotations:
+            summary: "Fim de job de envio que o consumer não aceitou em nenhuma tentativa"
+
+        - alert: MetaApiOutboundJobsNotEnded
+          expr: max(bevox_meta_api_outbound_jobs_not_ended) > 0
+          for: 15m
+          labels: { severity: info, priority: P3 }
+          annotations:
+            summary: "Jobs de envio com mais de uma hora sem fim (ver as linhas queued/sending de outbound_jobs)"
 
         - alert: MetaApiMetaLatencyP99
           expr: |

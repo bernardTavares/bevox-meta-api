@@ -45,7 +45,7 @@ This is the part of the repo I'd point a DevOps reviewer to.
 | Area | What's there |
 |---|---|
 | **Kubernetes** (`k8s/`) | **k3s** manifests: CloudNativePG cluster with scheduled backups, Redis StatefulSet (AOF), API Deployment (2 replicas, HPA 2–10, PDB), five worker Deployments, a migration Job, NetworkPolicy, and in-cluster **cloudflared** (2 replicas). The public endpoint goes through a Cloudflare Tunnel, so the host has no open inbound ports. |
-| **Observability** (`k8s/observability/`) | Prometheus ServiceMonitor; a PrometheusRule with 7 alerts (no ready replicas, 5xx rate, sendings with no known outcome, Meta p99 latency, dead letters growing, token disconnected, cleanup worker down); a Grafana dashboard; OTLP traces. |
+| **Observability** (`k8s/observability/`) | Prometheus ServiceMonitor; a PrometheusRule with 9 alerts (no ready replicas, 5xx rate, sendings with no known outcome, callbacks given up, jobs that do not end, Meta p99 latency, dead letters growing, token disconnected, cleanup worker down); a Grafana dashboard; OTLP traces. |
 | **Image** | Multi-stage Dockerfile with separate runtime and one-shot **migrator** images, non-root, with a healthcheck. |
 | **CI** | GitHub Actions builds both images on a **native arm64 runner** and pushes them to GHCR. Moving from QEMU emulation to the native runner took builds from timing out at 30 minutes down to 3–5 minutes. |
 | **Runbooks** (`docs/runbooks/`) | Incident response, Meta outage, disaster recovery, dead-letter replay, JWT and consumer-key rotation, token refresh, WABA disconnect recovery, GCP KMS provisioning. |

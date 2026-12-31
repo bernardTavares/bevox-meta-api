@@ -23,6 +23,7 @@ import { createBullMQConnection } from "./redis.js";
 import type { SealedSecrets } from "./job-seal.js";
 
 export const OUTBOUND_QUEUE = "outbound-meta";
+export const OUTBOUND_CALLBACK_QUEUE = "outbound-callback";
 export const WEBHOOK_DELIVERY_QUEUE = "webhook-delivery";
 export const MEDIA_DOWNLOAD_QUEUE = "media-download";
 
@@ -88,6 +89,7 @@ export function webhookDeliveryJobOptions(): JobsOptions {
 }
 
 let outbound: Queue | null = null;
+let outboundCallback: Queue | null = null;
 let webhookDelivery: Queue | null = null;
 let mediaDownload: Queue | null = null;
 
@@ -99,6 +101,16 @@ export function getOutboundQueue(): Queue {
     });
   }
   return outbound;
+}
+
+export function getOutboundCallbackQueue(): Queue {
+  if (!outboundCallback) {
+    outboundCallback = new Queue(OUTBOUND_CALLBACK_QUEUE, {
+      connection: createBullMQConnection(),
+      defaultJobOptions: DEFAULT_JOB_OPTIONS,
+    });
+  }
+  return outboundCallback;
 }
 
 export function getWebhookDeliveryQueue(): Queue {
@@ -129,6 +141,10 @@ export async function closeQueues(): Promise<void> {
     await outbound.close();
     outbound = null;
   }
+  if (outboundCallback) {
+    await outboundCallback.close();
+    outboundCallback = null;
+  }
   if (webhookDelivery) {
     await webhookDelivery.close();
     webhookDelivery = null;
@@ -141,6 +157,7 @@ export async function closeQueues(): Promise<void> {
 
 export function __resetQueuesForTests(): void {
   outbound = null;
+  outboundCallback = null;
   webhookDelivery = null;
   mediaDownload = null;
 }
@@ -174,6 +191,29 @@ export interface OutboundJobPayload {
    */
   sealed_secrets: SealedSecrets;
   callback_url?: string;
+  /**
+   * Every run of this job claimed its key before it called Meta. Absent in a
+   * job of an earlier version, of which nobody can say what its runs did.
+   */
+  claims?: boolean;
+  /** A job BullMQ gave up, already ended and told by the sweep. */
+  ended?: boolean;
+}
+
+/** What the consumer receives at the `callback_url`. */
+export interface OutboundCallback {
+  job_id: string;
+  status: "sent" | "failed";
+  channel: "whatsapp" | "instagram";
+  provider_message_id: string | null;
+  error: { code: string; message: string } | null;
+}
+
+export interface OutboundCallbackPayload {
+  callback: OutboundCallback;
+  callback_url: string;
+  /** Those of the job: the callback's secret is in them. */
+  sealed_secrets: SealedSecrets;
 }
 
 export interface MediaDownloadJobPayload {

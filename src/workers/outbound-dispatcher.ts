@@ -4,8 +4,8 @@
  * Consome jobs enfileirados por POST /v1/messages/async e:
  *   1. Resolve sender + token (igual sync).
  *   2. Chama Meta send.
- *   3. Atualiza OutboundJob (sent ou failed).
- *   4. Se callback_url: POST com HMAC-SHA256.
+ *   3. Atualiza OutboundJob (sent ou failed): `src/modules/messages/job-end.ts`.
+ *   4. Se callback_url: enfileira o callback (`outbound-callback.ts`).
  *   5. Errors retryable propagam → BullMQ retenta com backoff exponencial
  *      (até `attempts` configurado em queues.ts).
  *
@@ -18,148 +18,166 @@
  * `processOutboundJob` para invocação direta.
  */
 
-import { createHmac } from "node:crypto";
+import { Worker, type Queue } from "bullmq";
 
-import { Worker } from "bullmq";
-import { request } from "undici";
+import type { OutboundJob } from "@db/schema/index.js";
 
-import { errors, isAppError } from "@/lib/errors.js";
+import { isAppError } from "@/lib/errors.js";
 import { logger } from "@/lib/logger.js";
-import { workerJobsTotal } from "@/lib/metrics.js";
+import { outboundJobsNotEnded, workerJobsTotal } from "@/lib/metrics.js";
 import { createBullMQConnection, closeRedis } from "@/lib/redis.js";
-import { OUTBOUND_QUEUE, type OutboundJobPayload } from "@/lib/queues.js";
+import {
+  closeQueues,
+  getOutboundQueue,
+  OUTBOUND_QUEUE,
+  type OutboundJobPayload,
+} from "@/lib/queues.js";
 import { unsealOutboundJobSecrets } from "@/lib/job-seal.js";
 import { installShutdownHandlers, registerShutdownHook } from "@/lib/shutdown.js";
 import { startWorkerMetricsServer } from "@/lib/worker-metrics-server.js";
-import { incrementAttempts, updateJobStatus } from "@/modules/messages/repository.js";
 import { hashBody } from "@/modules/idempotency/service.js";
-import { sendMessage } from "@/modules/messages/service.js";
+import {
+  endJob,
+  jobKey,
+  queueCallback,
+  recordEnd,
+  unknownEnd,
+} from "@/modules/messages/job-end.js";
+import {
+  beginJobRun,
+  countJobsNotEnded,
+  findOutboundJob,
+  updateJobStatus,
+} from "@/modules/messages/repository.js";
 import type { SendMessageBody } from "@/modules/messages/schemas.js";
+import { sendMessage } from "@/modules/messages/service.js";
+import { startOutboundCallbackWorker } from "@/workers/outbound-callback.js";
 
 const WORKER_NAME = "outbound-dispatcher";
 
-interface CallbackPayload {
-  job_id: string;
-  status: "sent" | "failed";
-  channel: "whatsapp" | "instagram";
-  provider_message_id: string | null;
-  error: { code: string; message: string } | null;
+/** What the queue knows of this run. */
+export interface JobRun {
+  /** No other run follows a failure of this one. */
+  last: boolean;
+  /** An earlier run was of a version that did not claim the job's key. */
+  afterUnclaimed: boolean;
 }
 
-async function deliverCallback(
-  url: string,
-  secret: string | undefined,
-  payload: CallbackPayload,
-): Promise<void> {
-  const body = JSON.stringify(payload);
-  const headers: Record<string, string> = { "content-type": "application/json" };
-  if (secret) {
-    const sig = createHmac("sha256", secret).update(body).digest("hex");
-    headers["x-bevox-signature-256"] = `sha256=${sig}`;
+const RETRYABLE: ReadonlySet<string> = new Set([
+  "META_UNAVAILABLE",
+  "RATE_LIMITED",
+  // Another run of this job has it: the next one reads how that ended.
+  "IDEMPOTENCY_IN_PROGRESS",
+]);
+
+/**
+ * One run of a job. Returning means that the job ended and its callback is
+ * queued; throwing means that it did not, and BullMQ or the sweep comes back.
+ */
+export async function processOutboundJob(payload: OutboundJobPayload, run: JobRun): Promise<void> {
+  const { app_id: appId, job_id: jobId } = payload;
+
+  if (!(await beginJobRun(jobId))) {
+    const ended = await findOutboundJob(appId, jobId);
+    // It ended in a run that died before it could tell.
+    if (ended) return queueCallback(payload, ended);
   }
-  // Best-effort: timeout curto, falha não derruba o job (já está persistido).
-  try {
-    const res = await request(url, {
-      method: "POST",
-      headers,
-      body,
-      headersTimeout: 5_000,
-      bodyTimeout: 5_000,
-    });
-    if (res.statusCode >= 400) {
-      logger().warn(
-        { callback_url: url, status: res.statusCode, job_id: payload.job_id },
-        "callback delivery returned non-2xx",
-      );
-    }
-  } catch (err) {
-    logger().warn(
-      { callback_url: url, err, job_id: payload.job_id },
-      "callback delivery failed (best-effort, ignoring)",
-    );
-  }
+
+  const job = run.afterUnclaimed
+    ? await recordEnd(appId, jobId, unknownEnd())
+    : await send(payload, run);
+  if (job) await queueCallback(payload, job);
 }
 
-export async function processOutboundJob(payload: OutboundJobPayload): Promise<void> {
-  await incrementAttempts(payload.job_id);
-  await updateJobStatus(payload.job_id, { status: "sending" });
+async function send(payload: OutboundJobPayload, run: JobRun): Promise<OutboundJob | null> {
+  const { app_id: appId, job_id: jobId } = payload;
 
-  // Fix A3 (audit 2026-06-02): decifra request_body + callback_secret a partir
-  // do envelope sealed do payload. Falha decryption (auth tag inválida, AAD
-  // swap, ciphertext adulterado) é tratada como erro INTERNAL — não retryable.
-  // O encryption_context amarra ao { app_id, tenant_id, job_id } deste job.
-  const secrets = await unsealOutboundJobSecrets(payload.sealed_secrets);
-  const requestBody = secrets.request_body;
-  const callbackSecret = secrets.callback_secret;
+  // Fix A3 (audit 2026-06-02): decifra request_body a partir do envelope sealed
+  // do payload. O encryption_context amarra ao { app_id, tenant_id, job_id }
+  // deste job.
+  const { request_body: requestBody } = await unsealOutboundJobSecrets(payload.sealed_secrets);
 
-  // Reusa caminho síncrono — mesma lógica de validação + envio + persist.
-  // `sendMessage` cria um NOVO row de OutboundJob; aqui já temos um (queued).
-  // Para evitar duplicação, atualizamos o job existente em vez de delegar
-  // 100% para sendMessage. Reuso parcial:
-  //   - Reusamos service helpers via copy mínima abaixo.
-
-  // V1 simplificação: chamamos sendMessage e depois "merge" o resultado no
-  // job queued via update. Isso cria duas linhas (audit + queued) — aceitável
-  // em V1; refinar quando audit-log plugin estiver pronto.
-  let result;
-  let callbackPayload: CallbackPayload;
+  // V1: `sendMessage` cria a sua própria linha (audit), com a key do job; a
+  // linha do job é atualizada aqui.
+  let providerMessageId: string;
   try {
-    ({ answer: result } = await sendMessage({
+    const { answer } = await sendMessage({
       tenantId: payload.tenant_id,
-      claim: {
-        appId: payload.app_id,
-        // Idempotency key derivada do job_id pra não conflitar com outras chaves.
-        key: `async:${payload.job_id}`,
-        requestHash: hashBody(requestBody),
-      },
+      claim: { appId, key: jobKey(jobId), requestHash: hashBody(requestBody) },
       body: requestBody as unknown as SendMessageBody,
-    }));
-    await updateJobStatus(payload.job_id, {
-      status: "sent",
-      providerMessageId: result.provider_message_id,
-      lastError: null,
-      completedAt: new Date(),
     });
-    callbackPayload = {
-      job_id: payload.job_id,
-      status: "sent",
-      channel: payload.channel,
-      provider_message_id: result.provider_message_id,
-      error: null,
-    };
+    providerMessageId = answer.provider_message_id;
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
     const code = isAppError(err) ? err.code : "INTERNAL";
-    const isRetryable =
-      isAppError(err) &&
-      (err.code === "META_UNAVAILABLE" ||
-        err.code === "RATE_LIMITED" ||
-        // Another run of this job has it: the next one reads how that ended.
-        err.code === "IDEMPOTENCY_IN_PROGRESS");
-
-    await updateJobStatus(payload.job_id, {
-      status: isRetryable ? "queued" : "failed",
-      lastError: `${code}: ${message}`,
-      completedAt: isRetryable ? null : new Date(),
-    });
-
-    if (isRetryable) {
+    const message = `${code}: ${err instanceof Error ? err.message : String(err)}`;
+    if (code === "SEND_OUTCOME_UNKNOWN") {
+      return recordEnd(appId, jobId, { status: "failed", error: message });
+    }
+    if (RETRYABLE.has(code) && !run.last) {
+      await updateJobStatus(jobId, { status: "queued", lastError: message });
       // Re-throw para que BullMQ aplique backoff exponencial.
       throw err;
     }
+    // Not sent by this run. Whether by another one, the job's key says.
+    return endJob(appId, jobId, message);
+  }
+  return recordEnd(appId, jobId, { status: "sent", providerMessageId });
+}
 
-    callbackPayload = {
-      job_id: payload.job_id,
-      status: "failed",
-      channel: payload.channel,
-      provider_message_id: null,
-      error: { code, message },
-    };
+const SWEEP_EVERY_MS = 60_000;
+const SHOULD_HAVE_ENDED_MS = 3_600_000;
+let notEndedSeen = 0;
+
+/**
+ * Ends the jobs BullMQ gave up: the worker died more than once, or the last
+ * run could not record the end. One that some run may still be sending waits
+ * for the next round, and so does everything while the database is away.
+ *
+ * Jobs of an earlier version are not touched, only counted.
+ */
+export async function endAbandonedJobs(queue: Queue<OutboundJobPayload>): Promise<void> {
+  for (const job of await queue.getFailed(0, -1)) {
+    if (!job?.data.claims || job.data.ended) continue;
+    const { app_id: appId, job_id: jobId } = job.data;
+    try {
+      const ended = await endJob(
+        appId,
+        jobId,
+        `INTERNAL: the job was given up, ${job.failedReason}`,
+      );
+      if (ended) await queueCallback(job.data, ended);
+      await job.updateData({ ...job.data, ended: true });
+    } catch (err) {
+      if (isAppError(err) && err.code === "IDEMPOTENCY_IN_PROGRESS") continue;
+      logger().error({ err, job_id: jobId }, "abandoned job was not ended, will try again");
+    }
   }
 
-  if (payload.callback_url) {
-    await deliverCallback(payload.callback_url, callbackSecret, callbackPayload);
+  const notEnded = await countJobsNotEnded(new Date(Date.now() - SHOULD_HAVE_ENDED_MS));
+  outboundJobsNotEnded.set(notEnded);
+  if (notEnded > 0 && notEnded !== notEndedSeen) {
+    logger().warn({ jobs: notEnded }, "jobs that have not ended after an hour");
   }
+  notEndedSeen = notEnded;
+}
+
+function startSweep(): () => void {
+  let running = false;
+  const sweep = async () => {
+    if (running) return;
+    running = true;
+    try {
+      await endAbandonedJobs(getOutboundQueue());
+    } catch (err) {
+      logger().error({ err }, "sweep of abandoned jobs failed");
+    } finally {
+      running = false;
+    }
+  };
+  void sweep();
+  const timer = setInterval(() => void sweep(), SWEEP_EVERY_MS);
+  registerShutdownHook("outbound-sweep", () => clearInterval(timer));
+  return () => void sweep();
 }
 
 /**
@@ -169,7 +187,14 @@ export function startOutboundWorker(): Worker {
   const worker = new Worker<OutboundJobPayload>(
     OUTBOUND_QUEUE,
     async (job) => {
-      await processOutboundJob(job.data);
+      const ranBefore = job.attemptsStarted > 1;
+      const afterUnclaimed = ranBefore && !job.data.claims;
+      // A job of the earlier version that never ran: from now on it claims.
+      if (!job.data.claims && !ranBefore) await job.updateData({ ...job.data, claims: true });
+      await processOutboundJob(job.data, {
+        last: job.attemptsMade + 1 >= (job.opts.attempts ?? 1),
+        afterUnclaimed,
+      });
     },
     {
       connection: createBullMQConnection(),
@@ -177,6 +202,7 @@ export function startOutboundWorker(): Worker {
     },
   );
 
+  const sweep = startSweep();
   worker.on("completed", () => {
     workerJobsTotal.inc({ worker: WORKER_NAME, outcome: "ok" });
   });
@@ -186,6 +212,7 @@ export function startOutboundWorker(): Worker {
       { job_id: job?.id, err, attempts_made: job?.attemptsMade },
       "outbound job failed",
     );
+    if (job?.finishedOn) sweep();
   });
   worker.on("error", (err) => {
     logger().error({ err }, "outbound worker error");
@@ -203,15 +230,14 @@ const isMain =
 if (isMain) {
   installShutdownHandlers();
   registerShutdownHook("redis", () => closeRedis());
+  registerShutdownHook("queues", () => closeQueues());
   void startWorkerMetricsServer({ workerName: WORKER_NAME }).catch((err) => {
     logger().error({ err }, "failed to start worker metrics server");
   });
   startOutboundWorker();
+  startOutboundCallbackWorker();
   logger().info("outbound dispatcher started");
 }
 
 // Re-export para testes.
 export { OUTBOUND_QUEUE };
-
-// Defensivo: chamar errors aqui evita "unused import" se path acima muda.
-void errors;

@@ -347,7 +347,16 @@ export interface paths {
     };
     get?: never;
     put?: never;
-    /** Envio assíncrono (fila + callback) */
+    /**
+     * Envio assíncrono (fila + callback)
+     * @description Todo job termina: `sent`; `failed`, que diz que a mensagem não foi enviada; ou `failed` com
+     *     o código `SEND_OUTCOME_UNKNOWN`, quando não há como saber.
+     *
+     *     O fim é contado uma vez por job ao `callback_url`:
+     *     `{job_id, status: sent|failed, channel, provider_message_id, error: {code, message} | null}`.
+     *     O mesmo callback é repetido, até 5 vezes, enquanto a resposta não for 2xx: reconheça-o por
+     *     `job_id`. O fim fica também em `/v1/jobs/{job_id}`.
+     */
     post: operations["sendMessageAsync"];
     delete?: never;
     options?: never;
@@ -791,6 +800,10 @@ export interface components {
       /** @enum {string} */
       status: "queued" | "sending" | "sent" | "failed" | "expired";
       attempts?: number;
+      /**
+       * @description `CODIGO: texto`. Com `failed`, `SEND_OUTCOME_UNKNOWN` diz que a mensagem pode ter saído;
+       *     qualquer outro código diz que não saiu.
+       */
       last_error?: string | null;
       provider_message_id?: string | null;
       /** Format: date-time */

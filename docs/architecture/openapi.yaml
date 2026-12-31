@@ -594,6 +594,14 @@ paths:
     post:
       tags: [messages]
       summary: Envio assíncrono (fila + callback)
+      description: |
+        Todo job termina: `sent`; `failed`, que diz que a mensagem não foi enviada; ou `failed` com
+        o código `SEND_OUTCOME_UNKNOWN`, quando não há como saber.
+
+        O fim é contado uma vez por job ao `callback_url`:
+        `{job_id, status: sent|failed, channel, provider_message_id, error: {code, message} | null}`.
+        O mesmo callback é repetido, até 5 vezes, enquanto a resposta não for 2xx: reconheça-o por
+        `job_id`. O fim fica também em `/v1/jobs/{job_id}`.
       operationId: sendMessageAsync
       parameters:
         - $ref: "#/components/parameters/TenantId"
@@ -1288,7 +1296,12 @@ components:
         channel: { type: string, enum: [whatsapp, instagram] }
         status: { type: string, enum: [queued, sending, sent, failed, expired] }
         attempts: { type: integer }
-        last_error: { type: string, nullable: true }
+        last_error:
+          type: string
+          nullable: true
+          description: |
+            `CODIGO: texto`. Com `failed`, `SEND_OUTCOME_UNKNOWN` diz que a mensagem pode ter saído;
+            qualquer outro código diz que não saiu.
         provider_message_id: { type: string, nullable: true }
         created_at: { type: string, format: date-time }
         completed_at: { type: string, format: date-time, nullable: true }
