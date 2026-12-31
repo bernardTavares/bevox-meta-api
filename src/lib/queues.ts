@@ -11,14 +11,15 @@
  *     + backoff custom PRD §10.2 [0s, 30s, 2min, 10min, 1h, 6h]. Necessário
  *     para que o branch terminal `dead_letter` do worker (ver
  *     `src/workers/webhook-delivery.ts`) seja efetivamente alcançado.
- *   - jobId = OutboundJob.id (UUIDv7) ou `${subscription}:${event}` em
- *     webhook-delivery → idempotência da inserção.
+ *   - jobId = OutboundJob.id (UUIDv7), ou os nomes de `deliveryJobId` e
+ *     `mediaJobId` → idempotência da inserção. BullMQ recusa `:` num jobId.
  */
 
 import { Queue, type JobsOptions } from "bullmq";
 
 import { env } from "@/config/env.js";
 
+import { errors } from "./errors.js";
 import { createBullMQConnection } from "./redis.js";
 import type { SealedSecrets } from "./job-seal.js";
 
@@ -86,6 +87,33 @@ export function webhookDeliveryJobOptions(): JobsOptions {
     removeOnComplete: { age: SEVEN_DAYS_SECONDS, count: 10_000 },
     removeOnFail: { age: SEVEN_DAYS_SECONDS, count: 5_000 },
   };
+}
+
+/** One event for one subscription is one job, however often it is queued. */
+export const deliveryJobId = (subscriptionId: string, eventId: string): string =>
+  `${subscriptionId}-${eventId}`;
+
+/** One download for each event with media. */
+export const mediaJobId = (eventId: string): string => `media-${eventId}`;
+
+const QUEUED_WITHIN_MS = 5_000;
+
+/**
+ * Waits until the queue has taken the jobs, or fails. The queues' connections
+ * keep a command for as long as Redis is away, and whoever asked would wait
+ * with it. A job that enters after the failure does no harm: its name is the
+ * one the next try gives it.
+ */
+export async function whenQueued(adding: Array<Promise<unknown>>): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<never>((_, refuse) => {
+    timer = setTimeout(() => refuse(errors.internal("The queue did not answer")), QUEUED_WITHIN_MS);
+  });
+  try {
+    await Promise.race([Promise.all(adding), late]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 let outbound: Queue | null = null;

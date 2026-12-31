@@ -4,26 +4,34 @@
  * Pipeline:
  *   1. HMAC X-Hub-Signature-256 validado pela camada de routes (precisa do
  *      raw body — feito antes de chegar aqui).
- *   2. Dedupe por meta_event_id em Redis (SETNX TTL 24h).
+ *   2. Separa cada change nos seus eventos (`events-of-change.ts`).
  *   3. Resolve tenant via meta_waba_id ou meta_ig_id.
- *   4. Persiste InboundEvent com payload redacted.
- *   5. Lista subscriptions ativas + enfileira WebhookDelivery por subscription.
- *   6. Retorna 200 OK rapidamente (Meta exige < 5s).
+ *   4. Persiste cada InboundEvent uma vez, com as suas entregas, numa
+ *      transação. É o banco que reconhece o que a Meta repete.
+ *   5. Enfileira as entregas que faltam e o download da mídia.
+ *   6. Só então retorna 200 OK (Meta exige < 5s).
+ *
+ * An event is finished when it is kept and every delivery is queued. Until
+ * then Meta hears an error and repeats, and the repeat does what is missing:
+ * nothing marks an event as seen before it is safe.
  */
 
 import { publishEvent } from "@/lib/event-bus.js";
 import { logger, redactSecrets } from "@/lib/logger.js";
 import { metaWebhookProcessedTotal } from "@/lib/metrics.js";
 import {
+  deliveryJobId,
   getMediaDownloadQueue,
   getWebhookDeliveryQueue,
+  mediaJobId,
   webhookDeliveryJobOptions,
+  whenQueued,
 } from "@/lib/queues.js";
-import { getRedis } from "@/lib/redis.js";
 import { findIgByMetaIgId } from "@/modules/ig/repository.js";
 import { disconnectWabaByMetaWabaId, findWabaByMetaWabaId } from "@/modules/wabas/repository.js";
 
-import { insertInboundEvent, listActiveSubscriptions } from "./repository.js";
+import { eventsOfChange, type MetaEvent } from "./events-of-change.js";
+import { storeInboundEvent, type StoredInboundEvent } from "./repository.js";
 
 /** Objeto de mídia embutido numa mensagem WhatsApp inbound (Meta Cloud API). */
 type MetaInboundMediaObject = {
@@ -70,7 +78,7 @@ export interface InboundMediaRef {
 }
 
 /**
- * Extrai refs de mídia da PRIMEIRA mensagem WhatsApp inbound (V1 = WA-first).
+ * Extrai refs de mídia da mensagem WhatsApp do evento, que é uma só (V1 = WA-first).
  * Lê do `value` cru (antes do redact) porque redact não remove id/mime_type/
  * filename, mas construir a ref daqui é defesa em profundidade.
  */
@@ -101,8 +109,13 @@ function extractWaMediaRefs(value: Record<string, unknown> | undefined): {
   };
 }
 
-const DEDUPE_PREFIX = "inbound:event:";
-const DEDUPE_TTL_SECONDS = 24 * 3600;
+/**
+ * How long an identifier says that two events are the same one, where it is
+ * not the message's own: Instagram, for instance, gives a message and the
+ * reactions to it one `mid`. A message and each of its statuses are the same
+ * for as long as they are kept; Meta repeats for up to seven days.
+ */
+const SAME_EVENT_MS = 24 * 3_600_000;
 
 /**
  * Decide o `event_type` canônico a partir do object/field/payload.
@@ -181,18 +194,6 @@ export function extractMetaEventId(
   return null;
 }
 
-async function isDuplicate(metaEventId: string): Promise<boolean> {
-  // SET NX EX — retorna "OK" na 1ª vez, null se já existia.
-  const result = await getRedis().set(
-    `${DEDUPE_PREFIX}${metaEventId}`,
-    "1",
-    "EX",
-    DEDUPE_TTL_SECONDS,
-    "NX",
-  );
-  return result === null;
-}
-
 async function resolveTenant(
   object: string,
   entryId: string | undefined,
@@ -222,56 +223,46 @@ async function resolveTenant(
 export interface ProcessWebhookResult {
   /** Quantos eventos foram persistidos nesta requisição. */
   events_persisted: number;
-  /** Quantos foram ignorados como duplicata. */
+  /** Quantos já estavam persistidos: a Meta repetiu. */
   events_deduplicated: number;
-  /** Quantos webhook deliveries foram enfileirados. */
+  /** Quantas entregas foram postas na fila, ou já lá estavam. */
   deliveries_enqueued: number;
 }
 
 export async function processMetaWebhook(
   payload: MetaWebhookPayload,
 ): Promise<ProcessWebhookResult> {
-  const result: ProcessWebhookResult = {
-    events_persisted: 0,
-    events_deduplicated: 0,
-    deliveries_enqueued: 0,
-  };
-
-  const entries = payload.entry ?? [];
-  for (const entry of entries) {
-    // WhatsApp/IG diferem: WhatsApp usa entry.changes; IG usa entry.messaging.
-    const changes = entry.changes ?? [];
-
-    if (changes.length === 0 && entry.messaging) {
-      // IG payload simplificado — V1: classifica como message.received.
-      const event = await processSingle(payload.object, entry.id, undefined, undefined, {
-        messaging: entry.messaging,
-      });
-      if (event === "duplicate") result.events_deduplicated++;
-      else {
-        result.events_persisted++;
-        result.deliveries_enqueued += event;
+  const kept: KeptEvent[] = [];
+  try {
+    for (const entry of payload.entry ?? []) {
+      // WhatsApp/IG diferem: WhatsApp usa entry.changes; IG usa entry.messaging.
+      const changes = entry.changes ?? [];
+      if (changes.length === 0 && entry.messaging) {
+        // IG payload simplificado — V1: classifica como message.received.
+        const event = { value: undefined };
+        kept.push(
+          await keepEvent(payload.object, entry.id, undefined, event, {
+            messaging: entry.messaging,
+          }),
+        );
+        continue;
       }
-      continue;
-    }
-
-    for (const change of changes) {
-      const event = await processSingle(
-        payload.object,
-        entry.id,
-        change.field,
-        change.value,
-        change.value,
-      );
-      if (event === "duplicate") result.events_deduplicated++;
-      else {
-        result.events_persisted++;
-        result.deliveries_enqueued += event;
+      for (const change of changes) {
+        for (const event of eventsOfChange(payload.object, change.field, change.value)) {
+          kept.push(await keepEvent(payload.object, entry.id, change.field, event, event.value));
+        }
       }
     }
+  } finally {
+    // Also when one could not be kept: those before it do not wait for Meta's repeat.
+    await whenQueued(kept.flatMap(queueEvent));
   }
 
-  return result;
+  return {
+    events_persisted: kept.filter((one) => one.created).length,
+    events_deduplicated: kept.filter((one) => !one.created).length,
+    deliveries_enqueued: kept.reduce((sum, one) => sum + one.toDeliver.length, 0),
+  };
 }
 
 /** account_update com PARTNER_REMOVED → a WABA foi removida no lado Meta. */
@@ -287,21 +278,57 @@ function isPartnerRemoved(
   );
 }
 
-async function processSingle(
+interface KeptEvent extends StoredInboundEvent {
+  mediaId: string | null;
+}
+
+/** Puts in the queues what the event still needs. What is already there stays as it is. */
+function queueEvent({ event, toDeliver, mediaId }: KeptEvent): Array<Promise<unknown>> {
+  const queue = getWebhookDeliveryQueue();
+  // C3: explicita `attempts` (env-driven, default 8) + backoff PRD §10.2
+  // a nível-job para que o produtor não fique refém do defaultJobOptions
+  // da queue (que pode estar diferente em rotas de replay/admin). O
+  // worker é a SoT do schedule via `WEBHOOK_BACKOFF_STRATEGY` (registrada
+  // no `settings.backoffStrategy` em `startWebhookDeliveryWorker()`).
+  const adding: Array<Promise<unknown>> = toDeliver.map((delivery) =>
+    queue.add(
+      "deliver",
+      {
+        subscription_id: delivery.subscriptionId,
+        inbound_event_id: event.id,
+        event_type: event.eventType,
+      },
+      {
+        jobId: deliveryJobId(delivery.subscriptionId, event.id),
+        ...webhookDeliveryJobOptions(),
+      },
+    ),
+  );
+  // Download da mídia em background (janela ~5 min da CDN temporária da Meta).
+  if (mediaId !== null && event.appId !== null && event.tenantId !== null) {
+    adding.push(
+      getMediaDownloadQueue().add(
+        "download",
+        { app_id: event.appId, tenant_id: event.tenantId, media_id: mediaId },
+        {
+          jobId: mediaJobId(event.id),
+          attempts: 4,
+          backoff: { type: "exponential", delay: 5000 },
+        },
+      ),
+    );
+  }
+  return adding;
+}
+
+async function keepEvent(
   object: string,
   entryId: string,
   field: string | undefined,
-  value: Record<string, unknown> | undefined,
+  { value, status }: MetaEvent,
   rawForPersist: Record<string, unknown> | undefined,
-): Promise<"duplicate" | number> {
+): Promise<KeptEvent> {
   const metaEventId = extractMetaEventId(field, value);
-  if (metaEventId && (await isDuplicate(metaEventId))) {
-    // A6: contador de processados pós-HMAC. `deduplicated` indica Meta
-    // replayed (esperado em retries) ou config drift que causa loops.
-    metaWebhookProcessedTotal.inc({ outcome: "deduplicated" });
-    return "duplicate";
-  }
-
   const eventType = classifyEvent(object, field, value);
   const tenantInfo = await resolveTenant(object, entryId, value);
 
@@ -321,20 +348,32 @@ async function processSingle(
   const payloadJson: Record<string, unknown> =
     mediaRefs.length > 0 ? { ...persistedPayload, media: mediaRefs } : persistedPayload;
 
-  const event = await insertInboundEvent({
+  const isMessageOrStatus = object === "whatsapp_business_account" && field === "messages";
+  const stored = await storeInboundEvent({
     appId: tenantInfo?.appId ?? null,
     tenantId: tenantInfo?.tenantId ?? null,
     eventType,
     metaEventId,
+    status,
+    sameSince: isMessageOrStatus ? undefined : new Date(Date.now() - SAME_EVENT_MS),
     payloadJson,
   });
+  const { event } = stored;
+  const kept: KeptEvent = { ...stored, mediaId };
+
+  if (!stored.created) {
+    // A6: contador de processados pós-HMAC. `deduplicated` indica Meta
+    // replayed (esperado em retries) ou config drift que causa loops.
+    metaWebhookProcessedTotal.inc({ outcome: "deduplicated" });
+    return kept;
+  }
 
   if (!tenantInfo) {
     // Evento órfão: nada a entregar. Já persistido para investigação.
     // A6: contador separado de `persisted` — surge em `orphan` indica
     // WABA/IG desconectado ou configuração desalinhada com o consumer.
     metaWebhookProcessedTotal.inc({ outcome: "orphan" });
-    return 0;
+    return kept;
   }
 
   // A6: evento persistido COM tenant resolvido (caminho-feliz).
@@ -360,57 +399,17 @@ async function processSingle(
     }
   }
 
-  // Download da mídia em background (janela ~5 min da CDN temporária da Meta).
-  // Não bloqueia o 200; falha de enfileiramento não derruba o pipeline.
-  if (mediaId && mediaRefs.length > 0) {
-    try {
-      await getMediaDownloadQueue().add(
-        "download",
-        { app_id: tenantInfo.appId, tenant_id: tenantInfo.tenantId, media_id: mediaId },
-        { attempts: 4, backoff: { type: "exponential", delay: 5000 } },
-      );
-    } catch (err) {
-      logger().warn({ err, event_id: event.id }, "media download enqueue failed (non-blocking)");
-    }
-  }
-
-  // Publica em pub/sub para SSE subscribers (best-effort).
-  try {
-    await publishEvent({
-      event_id: event.id,
-      event_type: eventType,
-      app_id: tenantInfo.appId,
-      tenant_id: tenantInfo.tenantId,
-      occurred_at: event.receivedAt.toISOString(),
-      data: event.payloadJson,
-    });
-  } catch (err) {
+  // Publica em pub/sub para SSE subscribers (best-effort: o 200 não espera por ele).
+  void publishEvent({
+    event_id: event.id,
+    event_type: eventType,
+    app_id: tenantInfo.appId,
+    tenant_id: tenantInfo.tenantId,
+    occurred_at: event.receivedAt.toISOString(),
+    data: event.payloadJson,
+  }).catch((err: unknown) => {
     logger().warn({ err, event_id: event.id }, "publishEvent failed (non-blocking)");
-  }
+  });
 
-  const subs = await listActiveSubscriptions(tenantInfo.appId, tenantInfo.tenantId);
-  if (subs.length === 0) return 0;
-
-  const queue = getWebhookDeliveryQueue();
-  for (const sub of subs) {
-    // Filtro de event_types_filter (vazio = aceita todos).
-    if (sub.eventTypesFilter.length > 0 && !sub.eventTypesFilter.includes(eventType)) {
-      continue;
-    }
-    // C3: explicita `attempts` (env-driven, default 8) + backoff PRD §10.2
-    // a nível-job para que o produtor não fique refém do defaultJobOptions
-    // da queue (que pode estar diferente em rotas de replay/admin). O
-    // worker é a SoT do schedule via `WEBHOOK_BACKOFF_STRATEGY` (registrada
-    // no `settings.backoffStrategy` em `startWebhookDeliveryWorker()`).
-    await queue.add(
-      "deliver",
-      {
-        subscription_id: sub.id,
-        inbound_event_id: event.id,
-        event_type: eventType,
-      },
-      { jobId: `${sub.id}:${event.id}`, ...webhookDeliveryJobOptions() },
-    );
-  }
-  return subs.length;
+  return kept;
 }

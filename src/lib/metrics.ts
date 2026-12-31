@@ -126,7 +126,7 @@ export const metaWebhookReceivedTotal = new Counter({
  * A6 fix (audit 2026-06-02): pipeline de processamento (pós-HMAC) também
  * estava cego. Cada evento decomposto do payload entra em UM destes outcomes:
  *   - `persisted`: InboundEvent gravado com tenant resolvido.
- *   - `deduplicated`: meta_event_id já visto na janela TTL (24h Redis).
+ *   - `deduplicated`: evento já gravado (a Meta repetiu); as entregas em falta são enfileiradas.
  *   - `orphan`: persistido mas sem tenant resolvido (WABA/IG desconhecido).
  *
  * Permite alerting em surges de dedup (Meta replayed?) ou orphans (config
