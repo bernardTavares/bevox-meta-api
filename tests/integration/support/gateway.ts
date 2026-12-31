@@ -5,10 +5,13 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { generateKeyPairSync } from "node:crypto";
+import { createHmac, generateKeyPairSync } from "node:crypto";
+import { createServer as createHttpServer, type Server } from "node:http";
 import { createServer } from "node:net";
+import { gunzipSync } from "node:zlib";
 
 import { importPKCS8, SignJWT } from "jose";
+import { Redis } from "ioredis";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import pg from "pg";
 import { GenericContainer, Wait, type StartedTestContainer } from "testcontainers";
@@ -59,6 +62,7 @@ export class TestGateway {
   readonly meta = new StandInMeta();
   readonly appId = APP_ID;
   db!: pg.Pool;
+  queue!: Redis;
   private postgres: StartedTestContainer | null = null;
   private redis: StartedTestContainer | null = null;
   private readonly started: ChildProcess[] = [];
@@ -92,9 +96,11 @@ export class TestGateway {
       KMS_LOCAL_MASTER_KEY: Buffer.alloc(32, 0x42).toString("base64"),
       ADMIN_API_KEY: "test-admin-key-1234",
       WORKER_METRICS_PORT: "0",
+      META_WEBHOOK_APP_SECRET: "test-webhook-secret",
       TEST_STAND_IN_META: this.meta.url,
     };
     Object.assign(process.env, this.env);
+    this.queue = new Redis(this.env.REDIS_URL!, { maxRetriesPerRequest: null });
     this.db = new pg.Pool({ connectionString: this.env.DATABASE_URL, max: 4 });
     await this.seed();
   }
@@ -105,6 +111,7 @@ export class TestGateway {
     const { closeDb } = await import("@/db/client.js");
     await closeDb();
     await this.db?.end();
+    this.queue?.disconnect();
     await this.postgres?.stop();
     await this.redis?.stop();
   }
@@ -170,10 +177,10 @@ export class TestGateway {
     return { child, output: () => text };
   }
 
-  async api(): Promise<GatewayProcess> {
+  async api(env: NodeJS.ProcessEnv = {}): Promise<GatewayProcess> {
     const port = await freePort();
     const url = `http://127.0.0.1:${port}`;
-    const { child, output } = this.run("src/index.ts", { PORT: String(port) });
+    const { child, output } = this.run("src/index.ts", { PORT: String(port), ...env });
     await until(async () => {
       if (child.exitCode !== null) throw new Error(`the gateway did not start: ${output()}`);
       return fetch(`${url}/healthz`).then(
@@ -184,8 +191,11 @@ export class TestGateway {
     return { url, child, output };
   }
 
-  async worker(): Promise<{ child: ChildProcess; output: () => string }> {
-    const { child, output } = this.run("src/workers/outbound-dispatcher.ts", {});
+  async worker(env: NodeJS.ProcessEnv = {}): Promise<{
+    child: ChildProcess;
+    output: () => string;
+  }> {
+    const { child, output } = this.run("src/workers/outbound-dispatcher.ts", env);
     await until(() => {
       if (child.exitCode !== null) throw new Error(`the worker did not start: ${output()}`);
       return output().includes("outbound dispatcher started");
@@ -214,6 +224,7 @@ export class TestGateway {
     key: string,
     text: string,
     path: "/v1/messages" | "/v1/messages/async" = "/v1/messages",
+    more: Record<string, unknown> = {},
   ): Promise<Answer> {
     const res = await fetch(`${to.url}${path}`, {
       method: "POST",
@@ -223,6 +234,7 @@ export class TestGateway {
         to: "5500000000001",
         type: "text",
         content: { body: text },
+        ...more,
       }),
     });
     const body = (await res.json()) as Record<string, unknown>;
@@ -238,6 +250,58 @@ export class TestGateway {
   async get(from: { url: string }, path: string): Promise<Record<string, unknown>> {
     const res = await fetch(`${from.url}${path}`, { headers: await this.headers() });
     return (await res.json()) as Record<string, unknown>;
+  }
+
+  /** A webhook of Meta, signed with the test's secret. */
+  async webhook(to: { url: string }, payload: unknown): Promise<{ status: number; text: string }> {
+    const body = JSON.stringify(payload);
+    const signature = createHmac("sha256", "test-webhook-secret").update(body).digest("hex");
+    const res = await fetch(`${to.url}/webhooks/meta`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-hub-signature-256": `sha256=${signature}` },
+      body,
+    });
+    return { status: res.status, text: await res.text() };
+  }
+
+  /** While `during` runs, the database refuses every row of the table that is not like this. */
+  async refusing<T>(table: string, except: string, during: () => Promise<T>): Promise<T> {
+    await this.db.query(`ALTER TABLE ${table} ADD CONSTRAINT refuse CHECK (${except}) NOT VALID`);
+    try {
+      return await during();
+    } finally {
+      await this.db.query(`ALTER TABLE ${table} DROP CONSTRAINT refuse`);
+    }
+  }
+
+  /** Everything the queues keep, as text. */
+  async queueDump(): Promise<string> {
+    const all: string[] = [];
+    for (const key of await this.queue.keys("bull:*")) {
+      if ((await this.queue.type(key)) === "hash") {
+        all.push(key, JSON.stringify(await this.queue.hgetall(key)));
+      }
+    }
+    return all.join("\n");
+  }
+
+  /** Changes what the queue keeps of a job, to begin a case near its end. */
+  async setJob(
+    id: string,
+    to: { attempts?: number; stalled?: number; started?: number; data?: Record<string, unknown> },
+  ): Promise<void> {
+    const key = `bull:outbound-meta:${id}`;
+    const now = await this.queue.hgetall(key);
+    if (to.attempts !== undefined) {
+      const opts = JSON.parse(now.opts!) as Record<string, unknown>;
+      await this.queue.hset(key, "opts", JSON.stringify({ ...opts, attempts: to.attempts }));
+    }
+    if (to.stalled !== undefined) await this.queue.hset(key, "stc", to.stalled);
+    if (to.started !== undefined) await this.queue.hset(key, "ats", to.started);
+    if (to.data !== undefined) {
+      const data = JSON.parse(now.data!) as Record<string, unknown>;
+      await this.queue.hset(key, "data", JSON.stringify({ ...data, ...to.data }));
+    }
   }
 
   /** Makes a record as old as it would be after this long. */
@@ -256,4 +320,64 @@ export async function kill(child: ChildProcess): Promise<void> {
   const gone = new Promise((done) => child.once("exit", done));
   child.kill("SIGKILL");
   await gone;
+}
+
+/** Keeps what the gateway sends to a collector of traces or errors. */
+export class Collector {
+  /** The bodies, with the address each was sent to. */
+  readonly received: Array<{ path: string; body: string }> = [];
+  private server: Server | null = null;
+  port = 0;
+
+  async start(): Promise<void> {
+    this.server = createHttpServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const raw = Buffer.concat(chunks);
+        const zipped = req.headers["content-encoding"] === "gzip";
+        const body = (zipped ? gunzipSync(raw) : raw).toString();
+        this.received.push({ path: req.url ?? "", body });
+        res.writeHead(200, { "content-type": "application/json" }).end("{}");
+      });
+    });
+    await new Promise<void>((done) => this.server!.listen(0, "127.0.0.1", done));
+    this.port = (this.server.address() as { port: number }).port;
+  }
+
+  stop(): void {
+    this.server?.closeAllConnections();
+    this.server?.close();
+  }
+}
+
+/** A consumer of the gateway that keeps the callbacks it receives, and may refuse some. */
+export class CallbackReceiver {
+  readonly received: Array<{ job_id: string; status: string; error: { code: string } | null }> = [];
+  /** Statuses to answer with, in order; then 200. */
+  answers: number[] = [];
+  private server: Server | null = null;
+  url = "";
+
+  async start(): Promise<void> {
+    this.server = createHttpServer((req, res) => {
+      let raw = "";
+      req.on("data", (chunk: Buffer) => (raw += chunk.toString()));
+      req.on("end", () => {
+        this.received.push(JSON.parse(raw));
+        res.writeHead(this.answers.shift() ?? 200).end();
+      });
+    });
+    await new Promise<void>((done) => this.server!.listen(0, "127.0.0.1", done));
+    this.url = `http://127.0.0.1:${(this.server.address() as { port: number }).port}/callback`;
+  }
+
+  of(jobId: string) {
+    return this.received.filter((one) => one.job_id === jobId);
+  }
+
+  stop(): void {
+    this.server?.closeAllConnections();
+    this.server?.close();
+  }
 }

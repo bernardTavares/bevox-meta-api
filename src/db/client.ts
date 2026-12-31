@@ -14,6 +14,9 @@ import { Pool, type PoolConfig } from "pg";
 import * as schema from "@db/schema/index.js";
 
 import { env } from "@/config/env.js";
+import { keepValuesOutOfErrors } from "@/db/errors.js";
+
+keepValuesOutOfErrors();
 
 export type Database = NodePgDatabase<typeof schema>;
 export type { schema };

@@ -22,6 +22,31 @@ import { redactStringSecrets } from "@/lib/redact.js";
 
 let started = false;
 
+interface SpanOfDatabase {
+  instrumentationScope?: { name?: string };
+  status: { message?: string };
+}
+
+/**
+ * The instrumentation of Postgres writes the server's own words in the status
+ * of a failed statement, below the client that makes our errors safe, and the
+ * server may quote a value in them. The code is in the event it records.
+ */
+export function withoutDatabaseWords<E extends { export(spans: never, done: never): void }>(
+  exporter: E,
+): E {
+  const original = exporter.export.bind(exporter) as (spans: unknown, done: unknown) => void;
+  exporter.export = ((spans: SpanOfDatabase[], done: unknown) => {
+    for (const span of spans) {
+      if (span.instrumentationScope?.name?.endsWith("instrumentation-pg") && span.status.message) {
+        span.status.message = "database error";
+      }
+    }
+    original(spans, done);
+  }) as E["export"];
+  return exporter;
+}
+
 /**
  * Resolve a URL final do OTLP/HTTP traces exporter a partir do valor de
  * `OTEL_EXPORTER_OTLP_ENDPOINT`. A convenção OTLP/HTTP é que o endpoint base
@@ -93,9 +118,9 @@ export async function initTelemetry(): Promise<void> {
         ["service.namespace"]: "bevox",
         ["deployment.environment"]: cfg.NODE_ENV,
       }),
-      traceExporter: new OTLPTraceExporter({
-        url: resolveOtlpTracesUrl(cfg.OTEL_EXPORTER_OTLP_ENDPOINT),
-      }),
+      traceExporter: withoutDatabaseWords(
+        new OTLPTraceExporter({ url: resolveOtlpTracesUrl(cfg.OTEL_EXPORTER_OTLP_ENDPOINT) }),
+      ),
       instrumentations: [
         getNodeAutoInstrumentations({
           // Fastify, http, pg, ioredis, undici são auto. Deixar tudo on é

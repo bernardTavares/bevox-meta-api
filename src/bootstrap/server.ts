@@ -20,6 +20,7 @@ import fastify, { type FastifyInstance } from "fastify";
 import { env } from "@/config/env.js";
 import { uuidv7 } from "@/lib/uuid.js";
 import { httpRequestDuration, httpRequestsTotal } from "@/lib/metrics.js";
+import { serializeErrorRedacted } from "@/lib/redact.js";
 import { runWithContext, type RequestContext } from "@/lib/request-context.js";
 
 import { errorHandler } from "./error-handler.js";
@@ -76,6 +77,8 @@ export async function buildServer(): Promise<FastifyInstance> {
         // OAuth callback antes do Pino logar `req.url`. Ver
         // `src/bootstrap/logger.ts`.
         req: buildRequestSerializer(),
+        // Named fields only: see `src/lib/logger.ts`.
+        err: (err: unknown) => ({ stack: "", ...serializeErrorRedacted(err) }),
       },
       ...(cfg.NODE_ENV === "development"
         ? {
