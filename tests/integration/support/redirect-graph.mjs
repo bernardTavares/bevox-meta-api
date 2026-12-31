@@ -1,7 +1,8 @@
 /**
  * Loaded with `--import` in a gateway started by a test: whatever the process
- * asks of the Graph API goes to the stand-in, and any other address outside
- * this machine is refused. The gateway's own code and limits are untouched.
+ * asks of the Graph API goes to the stand-in, what it delivers to
+ * https://consumer.test goes to the test's consumer, and any other address
+ * outside this machine is refused. The gateway's own code and limits are untouched.
  */
 import { Agent, setGlobalDispatcher } from "undici";
 
@@ -13,6 +14,9 @@ class ToTheStandIn extends Agent {
     const { hostname } = new URL(String(options.origin));
     if (hostname === "graph.facebook.com") {
       return super.dispatch({ ...options, origin: standIn }, handler);
+    }
+    if (hostname === "consumer.test") {
+      return super.dispatch({ ...options, origin: process.env.TEST_CONSUMER }, handler);
     }
     if (hostname !== "127.0.0.1" && hostname !== "localhost") {
       throw new Error("a test tried to leave this machine");

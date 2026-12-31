@@ -22,14 +22,13 @@ vi.mock("undici", () => ({
 const subRepo = vi.hoisted(() => ({
   findSubscriptionById: vi.fn(),
   findOrCreateDelivery: vi.fn(),
+  markDeadLetter: vi.fn(),
   updateDeliveryAttempt: vi.fn(),
 }));
 vi.mock("@/modules/webhooks/repository.js", () => subRepo);
 
 const inboundRepo = vi.hoisted(() => ({
   findInboundEventById: vi.fn(),
-  insertInboundEvent: vi.fn(),
-  listActiveSubscriptions: vi.fn(),
 }));
 vi.mock("@/modules/inbound/repository.js", () => inboundRepo);
 
@@ -257,10 +256,9 @@ describe("processWebhookDelivery — falhas e retry", () => {
     expect(MAX_ATTEMPTS).toBe(8);
   });
 
-  it("C3: dead_letter é marcado quando attemptsMade alcança MAX_ATTEMPTS, mesmo com delivery.attempts atrasado", async () => {
-    // Cenário realista: BullMQ executou 8 vezes (job.attemptsMade=8),
-    // mas a coluna `attempts` da delivery está atrasada por race condition.
-    // Math.max(newAttempts, attemptsMade) garante terminal.
+  it("C3: dead_letter é marcado na última execução do BullMQ, mesmo com delivery.attempts atrasado", async () => {
+    // Na oitava e última execução BullMQ diz attemptsMade=7. A coluna
+    // `attempts` está atrasada: execuções que falharam antes do POST.
     subRepo.findOrCreateDelivery.mockResolvedValueOnce({
       id: "del-c3-aligned",
       subscriptionId: SUB_ID,
@@ -280,7 +278,7 @@ describe("processWebhookDelivery — falhas e retry", () => {
 
     await processWebhookDelivery(
       { subscription_id: SUB_ID, inbound_event_id: EVENT_ID, event_type: "x" },
-      MAX_ATTEMPTS, // BullMQ passa attemptsMade=MAX_ATTEMPTS na última execução
+      MAX_ATTEMPTS - 1,
     );
 
     expect(subRepo.updateDeliveryAttempt).toHaveBeenCalledWith(

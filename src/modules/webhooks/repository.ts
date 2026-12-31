@@ -6,7 +6,7 @@
  * delivery, mesmo em retries.
  */
 
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 
 import {
   webhookDeliveries,
@@ -132,18 +132,49 @@ export async function listDeadLetterDeliveries(
     );
 }
 
-export async function resetDeliveryForReplay(deliveryId: string): Promise<void> {
+/**
+ * Takes a delivery out of the dead letters and queues it again, or neither: if
+ * `queue` fails, it is still there for the next try. False when it is no longer
+ * a dead letter, because someone else is already replaying it.
+ */
+export async function replayDelivery(
+  deliveryId: string,
+  queue: () => Promise<void>,
+): Promise<boolean> {
+  return getDb().transaction(async (tx) => {
+    const rows = await tx
+      .update(webhookDeliveries)
+      .set({
+        status: "pending",
+        lastError: null,
+        lastResponseStatus: null,
+        lastAttemptAt: null,
+        nextRetryAt: null,
+        attempts: 0,
+      })
+      .where(and(eq(webhookDeliveries.id, deliveryId), eq(webhookDeliveries.status, "dead_letter")))
+      .returning({ id: webhookDeliveries.id });
+    if (rows.length === 0) return false;
+    await queue();
+    return true;
+  });
+}
+
+/** The queue gave the job up, wherever it broke: its delivery waits for a replay. */
+export async function markDeadLetter(
+  input: { subscriptionId: string; inboundEventId: string },
+  lastError: string,
+): Promise<void> {
   await getDb()
     .update(webhookDeliveries)
-    .set({
-      status: "pending",
-      lastError: null,
-      lastResponseStatus: null,
-      lastAttemptAt: null,
-      nextRetryAt: null,
-      attempts: 0,
-    })
-    .where(eq(webhookDeliveries.id, deliveryId));
+    .set({ status: "dead_letter", lastError, nextRetryAt: null })
+    .where(
+      and(
+        eq(webhookDeliveries.subscriptionId, input.subscriptionId),
+        eq(webhookDeliveries.inboundEventId, input.inboundEventId),
+        inArray(webhookDeliveries.status, ["pending", "failed"]),
+      ),
+    );
 }
 
 export async function updateDeliveryAttempt(

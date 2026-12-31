@@ -47,7 +47,7 @@ const webhooksRepo = vi.hoisted(() => ({
   listSubscriptionsByApp: vi.fn(),
   setSubscriptionStatus: vi.fn(),
   findSubscriptionScoped: vi.fn(),
-  resetDeliveryForReplay: vi.fn(),
+  replayDelivery: vi.fn(),
 }));
 vi.mock("@/modules/webhooks/repository.js", () => webhooksRepo);
 

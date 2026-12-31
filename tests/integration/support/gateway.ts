@@ -4,10 +4,11 @@
  * is `StandInMeta`.
  */
 
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHmac, generateKeyPairSync } from "node:crypto";
 import { createServer as createHttpServer, type Server } from "node:http";
 import { createServer } from "node:net";
+import { promisify } from "node:util";
 import { gunzipSync } from "node:zlib";
 
 import { importPKCS8, SignJWT } from "jose";
@@ -22,6 +23,8 @@ const APP_ID = "22222222-2222-7222-8222-222222222222";
 const TENANT_ID = "11111111-1111-7111-8111-111111111111";
 const WABA_ID = "33333333-3333-7333-8333-333333333333";
 const KEY_ID = "44444444-4444-7444-8444-444444444444";
+/** Every subscription of a test signs with it. */
+const SIGNING_SECRET = "test-signing-secret";
 
 export interface Answer {
   status: number;
@@ -168,7 +171,15 @@ export class TestGateway {
     const child = spawn(
       process.execPath,
       ["--import", "tsx/esm", "--import", "./tests/integration/support/redirect-graph.mjs", entry],
-      { env: { PATH: process.env.PATH, ...this.env, ...env }, stdio: ["ignore", "pipe", "pipe"] },
+      {
+        env: {
+          PATH: process.env.PATH,
+          TEST_CONSUMER: process.env.TEST_CONSUMER,
+          ...this.env,
+          ...env,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
     );
     let text = "";
     child.stdout!.on("data", (chunk: Buffer) => (text += chunk.toString()));
@@ -191,16 +202,64 @@ export class TestGateway {
     return { url, child, output };
   }
 
-  async worker(env: NodeJS.ProcessEnv = {}): Promise<{
-    child: ChildProcess;
-    output: () => string;
-  }> {
-    const { child, output } = this.run("src/workers/outbound-dispatcher.ts", env);
+  private async runWorker(entry: string, started: string, env: NodeJS.ProcessEnv) {
+    const { child, output } = this.run(entry, env);
     await until(() => {
       if (child.exitCode !== null) throw new Error(`the worker did not start: ${output()}`);
-      return output().includes("outbound dispatcher started");
+      return output().includes(started);
     }, 60_000);
     return { child, output };
+  }
+
+  worker(env: NodeJS.ProcessEnv = {}) {
+    return this.runWorker("src/workers/outbound-dispatcher.ts", "outbound dispatcher started", env);
+  }
+
+  /** The worker that takes the events to the consumers. */
+  deliveryWorker(env: NodeJS.ProcessEnv = {}) {
+    return this.runWorker(
+      "src/workers/webhook-delivery.ts",
+      "webhook-delivery worker started",
+      env,
+    );
+  }
+
+  /** A consumer's subscription, delivered at `/<name>` of the test's consumer. */
+  async subscribe(name: string, eventTypesFilter: string[] = []): Promise<string> {
+    const [{ getDb }, { webhookSubscriptions }, { encryptToken }] = await Promise.all([
+      import("@/db/client.js"),
+      import("@db/schema/index.js"),
+      import("@/lib/crypto-envelope.js"),
+    ]);
+    const sealed = await encryptToken(Buffer.from(SIGNING_SECRET), "test-key", { app_id: APP_ID });
+    const [row] = await getDb()
+      .insert(webhookSubscriptions)
+      .values({
+        appId: APP_ID,
+        url: `https://consumer.test/${name}`,
+        eventTypesFilter,
+        secretCiphertext: sealed.ciphertext,
+        secretDekCiphertext: sealed.dekCiphertext,
+        secretDekKeyId: sealed.dekKeyId,
+        secretEncryptionContext: sealed.encryptionContext,
+        secretAlgo: sealed.algo,
+        secretNonce: sealed.nonce,
+        secretAuthTag: sealed.authTag,
+      })
+      .returning();
+    return row!.id;
+  }
+
+  /** While `during` runs, the database or the queue is there and answers nothing. */
+  async frozen<T>(which: "postgres" | "redis", during: () => Promise<T>): Promise<T> {
+    const docker = promisify(execFile);
+    const id = this[which]!.getId();
+    await docker("docker", ["pause", id]);
+    try {
+      return await during();
+    } finally {
+      await docker("docker", ["unpause", id]);
+    }
   }
 
   private async headers(key?: string): Promise<Record<string, string>> {
@@ -285,6 +344,18 @@ export class TestGateway {
     return all.join("\n");
   }
 
+  /** The names of the jobs a queue keeps, whatever their state. */
+  async jobs(queue: string): Promise<string[]> {
+    const prefix = `bull:${queue}:`;
+    const names: string[] = [];
+    for (const key of await this.queue.keys(`${prefix}*`)) {
+      if ((await this.queue.type(key)) !== "hash") continue;
+      const name = key.slice(prefix.length);
+      if (name !== "meta") names.push(name);
+    }
+    return names.sort();
+  }
+
   /** Changes what the queue keeps of a job, to begin a case near its end. */
   async setJob(
     id: string,
@@ -343,6 +414,65 @@ export class Collector {
     });
     await new Promise<void>((done) => this.server!.listen(0, "127.0.0.1", done));
     this.port = (this.server.address() as { port: number }).port;
+  }
+
+  stop(): void {
+    this.server?.closeAllConnections();
+    this.server?.close();
+  }
+}
+
+interface Delivered {
+  /** The subscription's name. */
+  to: string;
+  event_id: string;
+  event_type: string;
+  tenant_id: string | null;
+  data: {
+    messages?: Array<{ id: string; type?: string; text?: { body: string } }>;
+    statuses?: Array<{ id: string; status: string }>;
+    contacts?: Array<{ wa_id: string }>;
+    media?: Array<{ media_key: string }>;
+  };
+}
+
+/** A consumer of the gateway's events. It keeps those whose signature is right. */
+export class EventConsumer {
+  readonly received: Delivered[] = [];
+  /** Statuses to answer with, in order; then 200. */
+  answers: number[] = [];
+  /** How long to hold each answer. */
+  lateMs = 0;
+  private server: Server | null = null;
+
+  async start(): Promise<void> {
+    this.server = createHttpServer((req, res) => {
+      let raw = "";
+      req.on("data", (chunk: Buffer) => (raw += chunk.toString()));
+      req.on("end", () => {
+        const [, t, v1] =
+          /^t=(\d+),v1=([0-9a-f]+)$/.exec(String(req.headers["x-bevox-signature"])) ?? [];
+        const right = createHmac("sha256", SIGNING_SECRET).update(`${t}.${raw}`).digest("hex");
+        if (v1 !== right) return res.writeHead(401).end();
+        this.received.push({ to: req.url!.slice(1), ...JSON.parse(raw) });
+        setTimeout(() => res.writeHead(this.answers.shift() ?? 200).end(), this.lateMs);
+      });
+    });
+    await new Promise<void>((done) => this.server!.listen(0, "127.0.0.1", done));
+    const { port } = this.server.address() as { port: number };
+    // Read by redirect-graph.mjs, in the processes started from here on.
+    process.env.TEST_CONSUMER = `http://127.0.0.1:${port}`;
+  }
+
+  /** What arrived about one message of WhatsApp, at one subscription or at all. */
+  of(wamid: string, to?: string): Delivered[] {
+    return this.received.filter(
+      (one) =>
+        (to === undefined || one.to === to) &&
+        [...(one.data.messages ?? []), ...(one.data.statuses ?? [])].some(
+          (item) => item.id === wamid,
+        ),
+    );
   }
 
   stop(): void {

@@ -20,7 +20,7 @@ import type { WebhookSubscription } from "@db/schema/index.js";
 
 import { encryptToken } from "@/lib/crypto-envelope.js";
 import { errors } from "@/lib/errors.js";
-import { getWebhookDeliveryQueue, webhookDeliveryJobOptions } from "@/lib/queues.js";
+import { getWebhookDeliveryQueue, webhookDeliveryJobOptions, whenQueued } from "@/lib/queues.js";
 import { findTenantById } from "@/modules/tenants/repository.js";
 
 import {
@@ -28,7 +28,7 @@ import {
   insertSubscription,
   listDeadLetterDeliveries,
   listSubscriptionsByApp,
-  resetDeliveryForReplay,
+  replayDelivery,
   setSubscriptionStatus,
 } from "./repository.js";
 import type {
@@ -183,21 +183,27 @@ export async function replayDeadLetters(
   // V1 simplificação — em prod talvez exigir app_id explícito.
   const rows = await listDeadLetterDeliveries(subscriptionId);
   const queue = getWebhookDeliveryQueue();
+  let replayed = 0;
   for (const r of rows) {
-    await resetDeliveryForReplay(r.id);
     // C3: explicita attempts/backoff PRD §10.2 também no replay-path,
     // para que jobs reinjetados respeitem o mesmo contrato do produtor
     // inbound (sem isso, jobs reinjetados herdariam `defaultJobOptions`
-    // da queue criada antes do fix).
-    await queue.add(
-      "deliver",
-      {
-        subscription_id: subscriptionId,
-        inbound_event_id: r.inboundEventId,
-        event_type: "replay",
-      },
-      { jobId: `replay:${r.id}:${Date.now()}`, ...webhookDeliveryJobOptions() },
+    // da queue criada antes do fix). Um nome por replay: o job anterior
+    // desta entrega pode ainda estar na fila, terminado.
+    const queued = await replayDelivery(r.id, () =>
+      whenQueued([
+        queue.add(
+          "deliver",
+          {
+            subscription_id: subscriptionId,
+            inbound_event_id: r.inboundEventId,
+            event_type: "replay",
+          },
+          { jobId: `replay-${r.id}-${Date.now()}`, ...webhookDeliveryJobOptions() },
+        ),
+      ]),
     );
+    if (queued) replayed++;
   }
-  return { subscription_id: subscriptionId, replayed: rows.length };
+  return { subscription_id: subscriptionId, replayed };
 }
