@@ -53,6 +53,10 @@ Observações:
 | `template.status_updated` | Aprovação/rejeição de template pela Meta. |
 | `phone_number.quality_changed` | Qualidade do número degradou ou voltou. |
 
+Cada evento de WhatsApp traz **uma** mensagem (`data.messages[0]`) ou **um** status (`data.statuses[0]`), com o contato dela em `data.contacts[0]`, mesmo quando a Meta junta vários num webhook só.
+
+**A ordem não é garantida**, nem entre mensagens nem entre status: `delivered` pode chegar depois de `read`. Ordene mensagens pelo `timestamp` delas e nunca volte um status para trás (`sent` < `delivered` < `read`).
+
 ## Mídia em `message.received` (WhatsApp)
 
 Quando a mensagem inbound carrega mídia (`image`, `audio`, `document`, `video`, `sticker`), o `data` do evento `message.received` inclui um array `media`:
@@ -142,7 +146,9 @@ function validateBevoxSignature(
 
 ## Idempotência no seu lado
 
-Eventos podem chegar duplicados (retry após timeout do seu handler). Cada evento tem `event_id` UUIDv7 estável.
+Eventos podem chegar duplicados (retry após timeout do seu handler). Cada evento tem `event_id` UUIDv7 estável: a mesma mensagem, ou o mesmo status dela, nunca chega com outro `event_id`, por mais que a Meta repita.
+
+Marque o evento como visto só depois de o ter guardado. Se marcar antes e falhar no meio, o retry da meta-api encontra a marca e o evento perde-se.
 
 ```ts
 // Pseudo:
