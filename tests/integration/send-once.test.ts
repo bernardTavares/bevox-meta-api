@@ -188,6 +188,23 @@ describe("the process is killed", () => {
   });
 });
 
+it("Meta took it and the database refuses the record: said to be sent, never sent again", async () => {
+  await gateway.db.query("ALTER TABLE outbound_jobs ADD CONSTRAINT refuse CHECK (false) NOT VALID");
+  try {
+    expect(await gateway.send(one, "unrecorded", WORDS + " 2")).toMatchObject({
+      status: 200,
+      body: { status: "sent" },
+    });
+  } finally {
+    await gateway.db.query("ALTER TABLE outbound_jobs DROP CONSTRAINT refuse");
+  }
+  await gateway.age("unrecorded", 60_000);
+  expect(await gateway.send(one, "unrecorded", WORDS + " 2")).toMatchObject({
+    code: "SEND_OUTCOME_UNKNOWN",
+  });
+  expect(meta.copies(WORDS + " 2")).toBe(1);
+});
+
 describe("how long a key is kept, with the clean-up running", () => {
   const cleanUp = async () => {
     const { cleanExpiredIdempotency } = await import("@/modules/cleanup/repository.js");
@@ -285,6 +302,7 @@ describe("the queue", () => {
 it("nothing the processes wrote has a message, a number or the token", () => {
   const written = one.output() + two.output();
   expect(written).toContain("SEND_OUTCOME_UNKNOWN");
+  expect(written).toContain("sending ended but was not recorded");
   for (const secret of ["not-a-real-token", "5500000000001", WORDS]) {
     expect(written).not.toContain(secret);
   }

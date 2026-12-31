@@ -159,9 +159,15 @@ export interface Answered<T> {
   replayed: boolean;
 }
 
-/** The key could not be settled. It stays claimed, so nothing is sent again under it. */
+/**
+ * The key could not be settled. It stays claimed, so nothing is sent again
+ * under it. Only the database's code is logged: the text of the error repeats
+ * the values of the statement, and the customer's number is one of them.
+ */
 function logUnsettled(err: unknown, claim: Claim, what: string): void {
-  logger().error({ err, app_id: claim.appId, idempotency_key: claim.key }, what);
+  const cause = err instanceof Error && err.cause ? err.cause : err;
+  const code = (cause as { code?: unknown } | null)?.code;
+  logger().error({ error_code: code, app_id: claim.appId, idempotency_key: claim.key }, what);
 }
 
 export async function sendMessage(input: {
