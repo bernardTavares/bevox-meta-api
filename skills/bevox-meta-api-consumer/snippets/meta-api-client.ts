@@ -76,6 +76,9 @@ export class MetaApiError extends Error {
       this.httpStatus === 502 ||
       this.httpStatus === 503 ||
       this.httpStatus === 504 ||
+      // A primeira request com esta key ainda corre: perguntar de novo não reenvia.
+      // SEND_OUTCOME_UNKNOWN fica de fora de propósito: a mensagem pode ter saído.
+      this.code === "IDEMPOTENCY_IN_PROGRESS" ||
       this.code === "META_UNAVAILABLE" ||
       this.code === "INTERNAL"
     );

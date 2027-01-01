@@ -96,11 +96,15 @@ const idem = vi.hoisted(() => {
       const k = `${input.appId}:${input.key}`;
       if (!store.has(k)) store.set(k, input);
     }),
+    claimSpy: vi.fn(async (_claim: unknown) => true),
+    endClaimSpy: vi.fn(async (_claim: unknown, _end: unknown) => {}),
   };
 });
 vi.mock("@/modules/idempotency/repository.js", () => ({
   findIdempotencyRecord: idem.findRecordSpy,
   saveIdempotencyRecord: idem.saveRecordSpy,
+  claimRecord: idem.claimSpy,
+  endClaim: idem.endClaimSpy,
 }));
 
 vi.mock("@/modules/tenants/repository.js", () => ({
@@ -153,11 +157,11 @@ vi.mock("@/modules/ig/repository.js", () => ({
 }));
 
 const msgRepo = vi.hoisted(() => ({
-  insertOutboundJob: vi.fn(),
+  settleSend: vi.fn(),
   insertQueuedJob: vi.fn(),
   findOutboundJob: vi.fn(),
   updateJobStatus: vi.fn(),
-  incrementAttempts: vi.fn(),
+  closeUnsentJob: vi.fn(),
 }));
 vi.mock("@/modules/messages/repository.js", () => msgRepo);
 
@@ -264,6 +268,48 @@ describe("POST /v1/messages/async", () => {
       callback_url: "https://app.example.com/cb",
     });
     expect(opts).toEqual({ jobId: body.job_id });
+  });
+
+  const queue = async (key: string) =>
+    app.inject({
+      method: "POST",
+      url: "/v1/messages/async",
+      headers: {
+        authorization: `Bearer ${await token("messages:write")}`,
+        "x-tenant-id": TENANT_ID,
+        "idempotency-key": key,
+      },
+      payload: { channel: "whatsapp", to: "5511", type: "text", content: { body: "x" } },
+    });
+
+  it("the job cannot be recorded: 500 and the key is free", async () => {
+    msgRepo.insertQueuedJob.mockRejectedValueOnce(new Error("database gone"));
+    const res = await queue("async-unrecorded");
+    expect(res.statusCode).toBe(500);
+    expect(idem.endClaimSpy.mock.calls.map(([, end]) => end)).toEqual([{ kind: "free" }]);
+  });
+
+  it("the queue fails and no worker has the job: it ends, 500 and the key is free", async () => {
+    queueAdd.fn.mockRejectedValueOnce(new Error("redis gone"));
+    msgRepo.findOutboundJob.mockResolvedValueOnce({ completedAt: null });
+    msgRepo.closeUnsentJob.mockImplementationOnce(
+      async (_c: unknown, _id: string, why: string) => ({
+        taken: true,
+        job: { status: "failed", lastError: why },
+      }),
+    );
+    const res = await queue("async-unqueued");
+    expect(res.statusCode).toBe(500);
+    expect(idem.endClaimSpy.mock.calls.map(([, end]) => end)).toEqual([{ kind: "free" }]);
+  });
+
+  it("the queue fails and a worker has the job: it is queued", async () => {
+    queueAdd.fn.mockRejectedValueOnce(new Error("redis gone"));
+    msgRepo.findOutboundJob.mockResolvedValueOnce({ completedAt: null });
+    msgRepo.closeUnsentJob.mockResolvedValueOnce({ taken: false });
+    const res = await queue("async-taken");
+    expect(res.statusCode).toBe(202);
+    expect(idem.endClaimSpy.mock.calls[0]![1]).toMatchObject({ kind: "completed", status: 202 });
   });
 
   it("payload persistido na DB tem PII redacted", async () => {
@@ -485,6 +531,23 @@ describe("GET /v1/messages/:message_id (A11)", () => {
     expect(body.status).toBe("failed");
     expect(body.error).toEqual({ code: "META_REJECTED", message: "Meta rejected: 131000" });
     expect(body.provider_message_id).toBeNull();
+  });
+
+  it("a sending nobody knows the end of is not said to be rejected", async () => {
+    const messageId = uuidv7();
+    msgRepo.findOutboundJob.mockResolvedValueOnce({
+      id: messageId,
+      status: "failed",
+      providerMessageId: null,
+      lastError: "SEND_OUTCOME_UNKNOWN: it may have been sent",
+      completedAt: new Date(),
+    });
+    const res = await app.inject({
+      method: "GET",
+      url: `/v1/messages/${messageId}`,
+      headers: { authorization: `Bearer ${await token("messages:write")}` },
+    });
+    expect(res.json().error.code).toBe("SEND_OUTCOME_UNKNOWN");
   });
 
   it("status interno `sending` é mapeado para `queued` no contrato público", async () => {

@@ -16,6 +16,7 @@ import { pino, type Logger as PinoLogger, type LoggerOptions } from "pino";
 
 import { env } from "@/config/env.js";
 
+import { serializeErrorRedacted } from "./redact.js";
 import { getContext } from "./request-context.js";
 
 /**
@@ -69,6 +70,9 @@ function buildLoggerOptions(): LoggerOptions {
       paths: REDACT_PATHS,
       censor: "[REDACTED]",
     },
+    // Named fields only. The default one writes every property of the error,
+    // and Redis puts the command there, with what was being stored.
+    serializers: { err: serializeErrorRedacted },
     base: {
       service: cfg.OTEL_SERVICE_NAME,
       env: cfg.NODE_ENV,

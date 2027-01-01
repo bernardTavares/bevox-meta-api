@@ -61,6 +61,17 @@ function verifySignature(rawBody: string, signatureHeader: string | undefined): 
   }
 }
 
+/** Meta's own limit for a webhook. One above ours would be refused at every repeat. */
+const META_PAYLOAD_MAX_BYTES = 3 * 1024 * 1024;
+
+/**
+ * Postgres keeps neither U+0000 nor half of a surrogate pair (a name cut in the
+ * middle of an emoji), and refuses the whole event. The rest of what the
+ * customer wrote matters more than one unreadable character.
+ */
+const storable = (_key: string, value: unknown): unknown =>
+  typeof value === "string" ? value.replace(/\0|\p{Surrogate}/gu, "\ufffd") : value;
+
 const inboundWebhooks: FastifyPluginAsync = async (app: FastifyInstance) => {
   // Child scope isola o content-type-parser sem precisar de prefix.
   // Routes registradas aqui continuam acessíveis na raiz (/webhooks/meta).
@@ -98,7 +109,7 @@ const inboundWebhooks: FastifyPluginAsync = async (app: FastifyInstance) => {
     });
 
     // ----- POST /webhooks/meta — receber eventos -----
-    scope.post("/webhooks/meta", async (req, reply) => {
+    scope.post("/webhooks/meta", { bodyLimit: META_PAYLOAD_MAX_BYTES }, async (req, reply) => {
       const sig = req.headers["x-hub-signature-256"];
       const sigStr = Array.isArray(sig) ? sig[0] : sig;
       const raw = req.rawWebhookBody ?? "";
@@ -118,14 +129,16 @@ const inboundWebhooks: FastifyPluginAsync = async (app: FastifyInstance) => {
       let payload: MetaWebhookPayload;
       try {
         payload =
-          raw.length === 0 ? ({} as MetaWebhookPayload) : (JSON.parse(raw) as MetaWebhookPayload);
+          raw.length === 0
+            ? ({} as MetaWebhookPayload)
+            : (JSON.parse(raw, storable) as MetaWebhookPayload);
       } catch {
         metaWebhookReceivedTotal.inc({ outcome: "parse_error" });
         throw errors.invalidInput("Webhook body is not valid JSON");
       }
 
-      // Roda síncrono mas leve. Meta exige < 5s. Se pesado, mover para queue
-      // (task #21+).
+      // O 200 diz à Meta que não repita: só depois de cada evento estar no banco
+      // e cada entrega na fila. Uma falha antes disso sai como erro.
       const result = await processMetaWebhook(payload);
       metaWebhookReceivedTotal.inc({ outcome: "ok" });
 

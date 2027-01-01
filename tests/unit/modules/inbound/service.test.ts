@@ -65,6 +65,8 @@ vi.mock("@/lib/event-bus.js", () => ({
 
 const APP_ID = "00000000-0000-7000-8000-000000000001";
 const TENANT_ID = "00000000-0000-7000-8000-000000000002";
+const EVENT_ID = "00000000-0000-7000-8000-0000000000ee";
+const SUBSCRIPTION_ID = "00000000-0000-7000-8000-0000000000ff";
 
 vi.mock("@/modules/wabas/repository.js", () => ({
   findWabaByMetaWabaId: vi.fn(async (metaWabaId: string) =>
@@ -90,10 +92,7 @@ vi.mock("@/modules/ig/repository.js", () => ({
   findIgByMetaIgId: vi.fn(async () => null),
 }));
 
-const inboundRepo = vi.hoisted(() => ({
-  insertInboundEvent: vi.fn(),
-  listActiveSubscriptions: vi.fn(),
-}));
+const inboundRepo = vi.hoisted(() => ({ storeInboundEvent: vi.fn() }));
 const wabaExtra = vi.hoisted(() => ({ disconnectWabaByMetaWabaId: vi.fn() }));
 vi.mock("@/modules/inbound/repository.js", () => inboundRepo);
 
@@ -111,30 +110,11 @@ beforeAll(() => {
 beforeEach(() => {
   webhookQueueAdd.fn.mockClear();
   mediaQueueAdd.fn.mockClear();
-  inboundRepo.insertInboundEvent.mockImplementation(async (input: any) => ({
-    id: "00000000-0000-7000-8000-0000000000ee",
-    ...input,
-    receivedAt: new Date("2024-01-01T00:00:00Z"),
-    dispatchedAt: null,
+  inboundRepo.storeInboundEvent.mockImplementation(async (input: any) => ({
+    event: { id: EVENT_ID, ...input, receivedAt: new Date("2024-01-01T00:00:00Z") },
+    created: true,
+    toDeliver: [{ subscriptionId: SUBSCRIPTION_ID, status: "pending" }],
   }));
-  inboundRepo.listActiveSubscriptions.mockResolvedValue([
-    {
-      id: "00000000-0000-7000-8000-0000000000ff",
-      appId: APP_ID,
-      tenantId: TENANT_ID,
-      url: "https://app.example.com/in",
-      eventTypesFilter: [],
-      status: "active",
-      secretCiphertext: Buffer.from(""),
-      secretDekCiphertext: Buffer.from(""),
-      secretDekKeyId: "",
-      secretEncryptionContext: {},
-      secretAlgo: "",
-      secretNonce: Buffer.from(""),
-      secretAuthTag: Buffer.from(""),
-      createdAt: new Date(),
-    },
-  ]);
   wabaExtra.disconnectWabaByMetaWabaId.mockResolvedValue({
     id: "00000000-0000-7000-8000-00000000000a",
     metaWabaId: "WABA-1",
@@ -194,7 +174,8 @@ describe("processMetaWebhook — enqueue contract (C3)", () => {
     await processMetaWebhook(buildWaPayload("wamid.c3.jobid") as never);
 
     const [, , opts] = webhookQueueAdd.fn.mock.calls[0]! as [string, unknown, any];
-    expect(opts.jobId).toMatch(/.+:.+/);
+    // BullMQ recusa um `:` no jobId; a fila de verdade está em tests/integration.
+    expect(opts.jobId).toBe(`${SUBSCRIPTION_ID}-${EVENT_ID}`);
   });
 });
 
@@ -237,7 +218,7 @@ describe("processMetaWebhook — COEX event types", () => {
       ],
     };
     await processMetaWebhook(payload as never);
-    const insert = inboundRepo.insertInboundEvent.mock.calls[0]![0];
+    const insert = inboundRepo.storeInboundEvent.mock.calls[0]![0];
     expect(insert.eventType).toBe("whatsapp.message_echo");
     expect(insert.metaEventId).toBe("wamid.echo.1");
   });
@@ -258,7 +239,7 @@ describe("processMetaWebhook — COEX event types", () => {
       ],
     };
     await processMetaWebhook(payload as never);
-    expect(inboundRepo.insertInboundEvent.mock.calls[0]![0].eventType).toBe(
+    expect(inboundRepo.storeInboundEvent.mock.calls[0]![0].eventType).toBe(
       "whatsapp.contact_synced",
     );
   });
@@ -279,7 +260,7 @@ describe("processMetaWebhook — COEX event types", () => {
       ],
     };
     await processMetaWebhook(payload as never);
-    expect(inboundRepo.insertInboundEvent.mock.calls[0]![0].eventType).toBe(
+    expect(inboundRepo.storeInboundEvent.mock.calls[0]![0].eventType).toBe(
       "whatsapp.history_synced",
     );
   });
@@ -307,7 +288,7 @@ describe("processMetaWebhook — PARTNER_REMOVED disconnect", () => {
     };
     await processMetaWebhook(payload as never);
     expect(wabaExtra.disconnectWabaByMetaWabaId).toHaveBeenCalledWith("WABA-1");
-    expect(inboundRepo.insertInboundEvent.mock.calls[0]![0].eventType).toBe(
+    expect(inboundRepo.storeInboundEvent.mock.calls[0]![0].eventType).toBe(
       "waba.connection_changed",
     );
   });

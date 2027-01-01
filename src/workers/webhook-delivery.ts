@@ -38,6 +38,7 @@ const WORKER_NAME = "webhook-delivery";
 import {
   findOrCreateDelivery,
   findSubscriptionById,
+  markDeadLetter,
   updateDeliveryAttempt,
 } from "@/modules/webhooks/repository.js";
 import { resolveSubscriptionSecret } from "@/modules/webhooks/secret-resolver.js";
@@ -45,6 +46,7 @@ import { resolveSubscriptionSecret } from "@/modules/webhooks/secret-resolver.js
 export interface WebhookDeliveryJob {
   subscription_id: string;
   inbound_event_id: string;
+  /** Diz de onde veio o job (`replay`); o consumidor recebe o tipo do evento. */
   event_type: string;
 }
 
@@ -59,6 +61,12 @@ export interface WebhookDeliveryJob {
  */
 export const MAX_ATTEMPTS = env().WEBHOOK_DELIVERY_MAX_RETRIES;
 const REQUEST_TIMEOUT_MS = 10_000;
+
+/**
+ * How many times a job may lose its worker (a deploy, a crash) and be taken by
+ * another. BullMQ's default is one: a second death gave the message up.
+ */
+const MAX_LOST_WORKERS = 10;
 
 interface CanonicalPayload {
   event_id: string;
@@ -159,7 +167,7 @@ export async function processWebhookDelivery(
 
   const canonical: CanonicalPayload = {
     event_id: event.id,
-    event_type: payload.event_type,
+    event_type: event.eventType,
     tenant_id: event.tenantId,
     occurred_at: event.receivedAt.toISOString(),
     data: event.payloadJson,
@@ -172,9 +180,9 @@ export async function processWebhookDelivery(
   const result = await deliverPost(sub.url, body, header);
 
   const newAttempts = (delivery.attempts ?? 0) + 1;
-  // attemptsMade vem do BullMQ (1-indexed após primeiro processamento).
-  // Usamos o maior dos dois para resiliência a inserts paralelos.
-  const totalAttempts = Math.max(newAttempts, attemptsMade);
+  // attemptsMade vem do BullMQ e não conta esta execução. Usamos o maior dos
+  // dois: uma execução que falhou antes do POST não conta na coluna.
+  const totalAttempts = Math.max(newAttempts, attemptsMade + 1);
 
   if (result.ok) {
     await updateDeliveryAttempt(delivery.id, {
@@ -220,6 +228,7 @@ export function startWebhookDeliveryWorker(): Worker {
     {
       connection: createBullMQConnection(),
       concurrency: 20,
+      maxStalledCount: MAX_LOST_WORKERS,
       // C3: custom backoff PRD §10.2 [0s,30s,2min,10min,1h,6h]. Jobs
       // enfileirados com `backoff: { type: WEBHOOK_BACKOFF_STRATEGY }`
       // (ver `webhookDeliveryJobOptions()` em lib/queues.ts) resolvem o
@@ -245,6 +254,13 @@ export function startWebhookDeliveryWorker(): Worker {
       { job_id: job?.id, attempts_made: job?.attemptsMade, err },
       "webhook delivery attempt failed",
     );
+    // The last run may break before it knows of its delivery (the database, the
+    // secret), or never end (its worker died): it is a dead letter all the same.
+    if (!job?.finishedOn) return;
+    const { subscription_id: subscriptionId, inbound_event_id: inboundEventId } = job.data;
+    void markDeadLetter({ subscriptionId, inboundEventId }, err.message).catch((why: unknown) => {
+      logger().error({ err: why, job_id: job.id }, "dead letter not recorded");
+    });
   });
   worker.on("error", (err) => {
     logger().error({ err }, "webhook delivery worker error");

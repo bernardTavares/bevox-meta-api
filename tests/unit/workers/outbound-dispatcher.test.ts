@@ -1,21 +1,15 @@
 /**
- * Unit tests — processOutboundJob (src/workers/outbound-dispatcher.ts).
+ * Unit tests — processOutboundJob e endAbandonedJobs
+ * (src/workers/outbound-dispatcher.ts): how a job ends and what is told.
  *
- * Cobertura: happy path (sent + callback HMAC), erros retryable
- * (META_UNAVAILABLE / RATE_LIMITED → queued + re-throw), terminais
- * (META_REJECTED / INTERNAL / INVALID_INPUT → failed + callback sem
- * re-throw), best-effort de callback (timeout/network/non-2xx engolidos),
- * e callback opcional sem secret.
- *
- * Espelha o padrão de tests/unit/workers/webhook-delivery.test.ts:
- *   - mocks via vi.hoisted (undici, repository, service)
- *   - REQUIRED_ENV no beforeAll
- *   - import dinâmico do worker depois do mock
+ * O banco e a fila são mocks; `job-end.ts` e o seal são reais. O callback em si
+ * está em outbound-callback.test.ts, e as mortes de processo em
+ * tests/integration/job-end.test.ts.
  */
 
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const REQUIRED_ENV: NodeJS.ProcessEnv = {
+Object.assign(process.env, {
   NODE_ENV: "test",
   LOG_LEVEL: "fatal",
   DATABASE_URL: "postgresql://bevox:pwd@localhost:5432/test",
@@ -24,478 +18,323 @@ const REQUIRED_ENV: NodeJS.ProcessEnv = {
   KMS_KEY_ID: "test-key",
   KMS_LOCAL_MASTER_KEY: Buffer.alloc(32, 0x42).toString("base64"),
   ADMIN_API_KEY: "test-admin-key-1234",
-};
-
-// undici.request mocked p/ inspecionar o POST do callback.
-const undiciState = vi.hoisted(() => ({
-  request: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
-}));
-vi.mock("undici", () => ({
-  request: (url: unknown, opts: unknown) => undiciState.request(url, opts),
-}));
-
-// Repository: incrementAttempts + updateJobStatus.
-const msgRepo = vi.hoisted(() => ({
-  incrementAttempts: vi.fn<(jobId: string) => Promise<void>>(async () => {}),
-  updateJobStatus: vi.fn<(jobId: string, patch: unknown) => Promise<unknown>>(async () => null),
-}));
-vi.mock("@/modules/messages/repository.js", () => msgRepo);
-
-// Service: sendMessage retorna SendMessageResponse ou lança AppError.
-const msgService = vi.hoisted(() => ({
-  sendMessage: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
-}));
-vi.mock("@/modules/messages/service.js", () => msgService);
-
-// Redis e env — mockados para evitar conexão real.
-vi.mock("@/lib/redis.js", () => ({
-  getRedis: () => ({ ping: async () => "PONG", quit: async () => "OK" }),
-  closeRedis: async () => {},
-  createBullMQConnection: () => ({ quit: async () => "OK" }),
-}));
-
-// NOTE (A3 fix): NÃO mockamos @/config/env.js — `unsealOutboundJobSecrets`
-// (chamado pelo worker) lê KMS_KEY_ID + KMS_LOCAL_MASTER_KEY via env() para
-// decifrar o sealed_secrets do payload. Carregamos process.env real com o
-// REQUIRED_ENV (cobertura igual a tests/unit/lib/job-seal.test.ts).
-process.env.NODE_ENV = "test";
-process.env.LOG_LEVEL = REQUIRED_ENV.LOG_LEVEL!;
-process.env.DATABASE_URL = REQUIRED_ENV.DATABASE_URL!;
-process.env.REDIS_URL = REQUIRED_ENV.REDIS_URL!;
-process.env.KMS_PROVIDER = REQUIRED_ENV.KMS_PROVIDER!;
-process.env.KMS_KEY_ID = REQUIRED_ENV.KMS_KEY_ID!;
-process.env.KMS_LOCAL_MASTER_KEY = REQUIRED_ENV.KMS_LOCAL_MASTER_KEY!;
-process.env.ADMIN_API_KEY = REQUIRED_ENV.ADMIN_API_KEY!;
-
-const { __resetLoggerForTests } = await import("@/lib/logger.js");
-const { __resetEnvCacheForTests } = await import("@/config/env.js");
-const { __resetKmsClientForTests } = await import("@/integration/kms-client.js");
-const { sealOutboundJobSecrets } = await import("@/lib/job-seal.js");
-const { processOutboundJob } = await import("@/workers/outbound-dispatcher.js");
-const { AppError } = await import("@/lib/errors.js");
-const { uuidv7 } = await import("@/lib/uuid.js");
-const { createHmac: nodeCreateHmac } = await import("node:crypto");
-
-beforeAll(() => {
-  for (const [k, v] of Object.entries(REQUIRED_ENV)) process.env[k] = v;
-  __resetEnvCacheForTests();
-  __resetLoggerForTests();
-  __resetKmsClientForTests();
 });
 
 const APP_ID = "00000000-0000-7000-8000-000000000001";
 const TENANT_ID = "00000000-0000-7000-8000-000000000002";
+const JOB_ID = "00000000-0000-7000-8000-000000000003";
 
-interface JobOverrides {
-  job_id?: string;
-  callback_url?: string;
-  callback_secret?: string;
-  channel?: "whatsapp" | "instagram";
-  request_body?: Record<string, unknown>;
-}
+/** The job's row, and a repository that changes it as the real one does. */
+const db = vi.hoisted(() => ({
+  row: null as Record<string, any> | null,
+  keyTaken: false,
+  record: null as Record<string, unknown> | null,
+}));
+const repo = vi.hoisted(() => ({
+  beginJobRun: vi.fn(async () => {
+    if (!db.row || db.row.completedAt) return false;
+    db.row = { ...db.row, status: "sending", attempts: db.row.attempts + 1 };
+    return true;
+  }),
+  updateJobStatus: vi.fn(async (_id: string, patch: Record<string, unknown>) => {
+    if (!db.row || db.row.completedAt) return null;
+    return (db.row = { ...db.row, ...patch });
+  }),
+  findOutboundJob: vi.fn(async () => db.row),
+  closeUnsentJob: vi.fn(async (_claim: unknown, _id: string, error: string) => {
+    if (db.keyTaken) return { taken: false };
+    db.keyTaken = true;
+    if (!db.row || db.row.completedAt) return { taken: true, job: null };
+    db.row = { ...db.row, status: "failed", lastError: error, completedAt: new Date() };
+    return { taken: true, job: db.row };
+  }),
+  countJobsNotEnded: vi.fn(async () => 0),
+}));
+vi.mock("@/modules/messages/repository.js", () => repo);
+vi.mock("@/modules/idempotency/repository.js", () => ({
+  findIdempotencyRecord: async () => db.record,
+  claimRecord: vi.fn(),
+}));
 
-const DEFAULT_REQUEST_BODY: Record<string, unknown> = {
-  to: "5511999999999",
-  type: "text",
-  text: { body: "hello" },
-};
+const service = vi.hoisted(() => ({
+  sendMessage: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
+}));
+vi.mock("@/modules/messages/service.js", () => service);
 
-/**
- * Constrói o payload BullMQ pós-A3 (sealed_secrets envelope), espelhando o
- * formato emitido por `enqueueMessage` em src/modules/messages/service.ts.
- * Async para usar o seal real (KMS local).
- */
-async function makePayload(overrides: JobOverrides = {}) {
-  const jobId = overrides.job_id ?? uuidv7();
-  const requestBody = overrides.request_body ?? DEFAULT_REQUEST_BODY;
-  const sealed = await sealOutboundJobSecrets({
-    appId: APP_ID,
-    tenantId: TENANT_ID,
-    jobId,
-    secrets: {
-      request_body: requestBody,
-      ...(overrides.callback_secret !== undefined
-        ? { callback_secret: overrides.callback_secret }
-        : {}),
-    },
-  });
+const callbacks = vi.hoisted(() => ({
+  add: vi.fn<(name: string, data: any, opts: { jobId: string }) => Promise<void>>(async () => {}),
+}));
+vi.mock("@/lib/queues.js", () => ({
+  OUTBOUND_QUEUE: "outbound-meta",
+  OUTBOUND_CALLBACK_QUEUE: "outbound-callback",
+  getOutboundCallbackQueue: () => callbacks,
+  getOutboundQueue: () => ({}),
+  closeQueues: async () => {},
+}));
+vi.mock("@/lib/redis.js", () => ({
+  closeRedis: async () => {},
+  createBullMQConnection: () => ({ quit: async () => "OK" }),
+}));
+
+const { errors } = await import("@/lib/errors.js");
+const { sealOutboundJobSecrets } = await import("@/lib/job-seal.js");
+const { outboundJobsEndedTotal, outboundJobsNotEnded, __resetMetricsForTests } =
+  await import("@/lib/metrics.js");
+const { endAbandonedJobs, processOutboundJob } = await import("@/workers/outbound-dispatcher.js");
+
+const BODY = { to: "5500000000001", type: "text", content: { body: "hello" } };
+const RUN = { last: false, afterUnclaimed: false };
+const LAST = { last: true, afterUnclaimed: false };
+
+async function payload(over: Record<string, unknown> = {}) {
   return {
-    job_id: jobId,
+    job_id: JOB_ID,
     app_id: APP_ID,
     tenant_id: TENANT_ID,
     idempotency_key: "idem-key-1",
-    channel: overrides.channel ?? ("whatsapp" as const),
-    sealed_secrets: sealed,
-    callback_url: overrides.callback_url,
-    // Mantemos request_body em escopo de teste para asserções de igualdade
-    // com `sendMessage` mock — NÃO faz parte do payload BullMQ.
-    _testRequestBody: requestBody,
+    channel: "whatsapp" as const,
+    sealed_secrets: await sealOutboundJobSecrets({
+      appId: APP_ID,
+      tenantId: TENANT_ID,
+      jobId: JOB_ID,
+      secrets: { request_body: BODY, callback_secret: "shared-secret" },
+    }),
+    callback_url: "https://app.example.com/cb",
+    claims: true,
+    ...over,
   };
 }
 
+const sent = { answer: { provider_message_id: "wamid.AAA", status: "sent" }, replayed: false };
+const told = () => callbacks.add.mock.calls.map(([, data]) => data.callback);
+const endedAs = async () =>
+  (await outboundJobsEndedTotal.get()).values
+    .filter((one) => one.value > 0)
+    .map((one) => [one.labels.outcome, one.value]);
+
 beforeEach(() => {
-  undiciState.request.mockReset();
-  msgRepo.incrementAttempts.mockClear();
-  msgRepo.updateJobStatus.mockClear();
-  msgService.sendMessage.mockReset();
+  db.row = {
+    id: JOB_ID,
+    channel: "whatsapp",
+    status: "queued",
+    attempts: 0,
+    providerMessageId: null,
+    lastError: null,
+    completedAt: null,
+  };
+  db.keyTaken = false;
+  db.record = null;
+  __resetMetricsForTests();
 });
 
 afterEach(() => {
   vi.clearAllMocks();
+  service.sendMessage.mockReset();
 });
 
-afterAll(() => {
-  vi.restoreAllMocks();
-});
+describe("a run that ends the job", () => {
+  it("sent: recorded, told and counted once", async () => {
+    service.sendMessage.mockResolvedValueOnce(sent);
+    const job = await payload();
+    await processOutboundJob(job, RUN);
 
-// ---------------------------------------------------------------------------
-// Happy path
-// ---------------------------------------------------------------------------
-
-describe("processOutboundJob — happy path", () => {
-  it("sendMessage OK → updateJobStatus(sending → sent) + callback com HMAC-SHA256", async () => {
-    const payload = await makePayload({
-      callback_url: "https://app.example.com/cb",
-      callback_secret: "shared-secret-123",
-    });
-    msgService.sendMessage.mockResolvedValueOnce({
-      message_id: "msg-1",
-      provider_message_id: "wamid.AAA",
-      channel: "whatsapp",
-      status: "sent",
-    });
-    undiciState.request.mockResolvedValueOnce({
-      statusCode: 200,
-      body: { dump: async () => undefined },
-    });
-
-    await processOutboundJob(payload);
-
-    // Ordem de chamadas: incrementAttempts, updateJobStatus(sending), sendMessage, updateJobStatus(sent), callback.
-    expect(msgRepo.incrementAttempts).toHaveBeenCalledTimes(1);
-    expect(msgRepo.incrementAttempts).toHaveBeenCalledWith(payload.job_id);
-
-    expect(msgRepo.updateJobStatus).toHaveBeenCalledTimes(2);
-    expect(msgRepo.updateJobStatus).toHaveBeenNthCalledWith(1, payload.job_id, {
-      status: "sending",
-    });
-    expect(msgRepo.updateJobStatus).toHaveBeenNthCalledWith(
-      2,
-      payload.job_id,
-      expect.objectContaining({
-        status: "sent",
-        providerMessageId: "wamid.AAA",
-        lastError: null,
-        completedAt: expect.any(Date),
-      }),
-    );
-
-    expect(msgService.sendMessage).toHaveBeenCalledTimes(1);
-    expect(msgService.sendMessage).toHaveBeenCalledWith({
-      appId: APP_ID,
+    expect(service.sendMessage).toHaveBeenCalledWith({
       tenantId: TENANT_ID,
-      idempotencyKey: `async:${payload.job_id}`,
-      body: payload._testRequestBody,
+      claim: {
+        appId: APP_ID,
+        key: `async:${JOB_ID}`,
+        requestHash: expect.stringMatching(/^[0-9a-f]{64}$/),
+      },
+      body: BODY,
     });
-
-    // Callback enviado com body JSON canônico + HMAC.
-    expect(undiciState.request).toHaveBeenCalledTimes(1);
-    const [url, opts] = undiciState.request.mock.calls[0]! as [string, any];
-    expect(url).toBe("https://app.example.com/cb");
-    expect(opts.method).toBe("POST");
-    expect(opts.headers["content-type"]).toBe("application/json");
-
-    const body = JSON.parse(opts.body);
-    expect(body).toEqual({
-      job_id: payload.job_id,
+    expect(db.row).toMatchObject({
       status: "sent",
-      channel: "whatsapp",
-      provider_message_id: "wamid.AAA",
-      error: null,
+      attempts: 1,
+      providerMessageId: "wamid.AAA",
+      completedAt: expect.any(Date),
     });
-
-    // Assinatura: sha256=<hex(HMAC(secret, JSON.stringify(payload)))>.
-    const expected = nodeCreateHmac("sha256", "shared-secret-123").update(opts.body).digest("hex");
-    expect(opts.headers["x-bevox-signature-256"]).toBe(`sha256=${expected}`);
-  });
-
-  it("sem callback_url → não chama undici.request", async () => {
-    const payload = await makePayload();
-    msgService.sendMessage.mockResolvedValueOnce({
-      message_id: "msg-1",
-      provider_message_id: "wamid.BBB",
-      channel: "whatsapp",
-      status: "sent",
-    });
-
-    await processOutboundJob(payload);
-
-    expect(undiciState.request).not.toHaveBeenCalled();
-    expect(msgRepo.updateJobStatus).toHaveBeenLastCalledWith(
-      payload.job_id,
-      expect.objectContaining({ status: "sent" }),
+    expect(callbacks.add).toHaveBeenCalledExactlyOnceWith(
+      "callback",
+      {
+        callback: {
+          job_id: JOB_ID,
+          status: "sent",
+          channel: "whatsapp",
+          provider_message_id: "wamid.AAA",
+          error: null,
+        },
+        callback_url: "https://app.example.com/cb",
+        sealed_secrets: job.sealed_secrets,
+      },
+      { jobId: JOB_ID },
     );
+    expect(await endedAs()).toEqual([["sent", 1]]);
   });
 
-  it("callback_url sem secret → POST sem x-bevox-signature-256", async () => {
-    const payload = await makePayload({ callback_url: "https://app.example.com/cb" });
-    msgService.sendMessage.mockResolvedValueOnce({
-      message_id: "msg-1",
-      provider_message_id: "wamid.CCC",
-      channel: "whatsapp",
-      status: "sent",
-    });
-    undiciState.request.mockResolvedValueOnce({
-      statusCode: 200,
-      body: { dump: async () => undefined },
-    });
+  it("no callback_url: nobody is told", async () => {
+    service.sendMessage.mockResolvedValueOnce(sent);
+    await processOutboundJob(await payload({ callback_url: undefined }), RUN);
+    expect(db.row!.status).toBe("sent");
+    expect(callbacks.add).not.toHaveBeenCalled();
+  });
 
-    await processOutboundJob(payload);
+  it.each([
+    ["META_REJECTED", errors.metaRejected("invalid template"), "invalid template"],
+    ["INVALID_INPUT", errors.invalidInput("wrong"), "wrong"],
+    ["INTERNAL", new Error("kaboom"), "kaboom"],
+  ])("%s: failed, and its key is taken so that no run sends it", async (code, err, message) => {
+    service.sendMessage.mockRejectedValueOnce(err);
+    await processOutboundJob(await payload(), RUN);
+    expect(db.row).toMatchObject({ status: "failed", lastError: `${code}: ${message}` });
+    expect(db.keyTaken).toBe(true);
+    expect(told()).toEqual([
+      expect.objectContaining({ status: "failed", error: { code, message } }),
+    ]);
+    expect(await endedAs()).toEqual([["failed", 1]]);
+  });
 
-    expect(undiciState.request).toHaveBeenCalledTimes(1);
-    const [, opts] = undiciState.request.mock.calls[0]! as [string, any];
-    expect(opts.headers["content-type"]).toBe("application/json");
-    expect(opts.headers["x-bevox-signature-256"]).toBeUndefined();
+  it("SEND_OUTCOME_UNKNOWN: said with its code, and counted apart", async () => {
+    service.sendMessage.mockRejectedValueOnce(errors.sendOutcomeUnknown());
+    await processOutboundJob(await payload(), RUN);
+    expect(db.row!.lastError).toMatch(/^SEND_OUTCOME_UNKNOWN: /);
+    expect(told()[0].error.code).toBe("SEND_OUTCOME_UNKNOWN");
+    expect(await endedAs()).toEqual([["unknown", 1]]);
   });
 });
 
-// ---------------------------------------------------------------------------
-// Erros retryable → queued + re-throw
-// ---------------------------------------------------------------------------
+describe("a failure that may pass", () => {
+  const passing = [
+    ["META_UNAVAILABLE", errors.metaUnavailable()],
+    ["RATE_LIMITED", errors.rateLimited(1, "app")],
+    ["IDEMPOTENCY_IN_PROGRESS", errors.idempotencyInProgress(2)],
+  ] as const;
 
-describe("processOutboundJob — erros retryable", () => {
-  it("META_UNAVAILABLE → updateJobStatus(queued, completedAt=null) + re-throw + sem callback", async () => {
-    const payload = await makePayload({
-      callback_url: "https://app.example.com/cb",
-      callback_secret: "secret",
-    });
-    msgService.sendMessage.mockRejectedValueOnce(
-      new AppError({ code: "META_UNAVAILABLE", message: "upstream 502" }),
-    );
-
-    await expect(processOutboundJob(payload)).rejects.toMatchObject({
-      code: "META_UNAVAILABLE",
-    });
-
-    // updateJobStatus chamado 2x: sending, depois queued.
-    expect(msgRepo.updateJobStatus).toHaveBeenCalledTimes(2);
-    expect(msgRepo.updateJobStatus).toHaveBeenNthCalledWith(1, payload.job_id, {
-      status: "sending",
-    });
-    expect(msgRepo.updateJobStatus).toHaveBeenNthCalledWith(2, payload.job_id, {
-      status: "queued",
-      lastError: "META_UNAVAILABLE: upstream 502",
-      completedAt: null,
-    });
-
-    // Callback NÃO disparado em retryable (BullMQ vai retentar).
-    expect(undiciState.request).not.toHaveBeenCalled();
+  it.each(passing)("%s, with runs left: queued, nobody told", async (code, err) => {
+    service.sendMessage.mockRejectedValueOnce(err);
+    await expect(processOutboundJob(await payload(), RUN)).rejects.toBe(err);
+    expect(db.row).toMatchObject({ status: "queued", completedAt: null });
+    expect(db.row!.lastError).toMatch(new RegExp(`^${code}: `));
+    expect(callbacks.add).not.toHaveBeenCalled();
   });
 
-  it("RATE_LIMITED → queued + re-throw + sem callback", async () => {
-    const payload = await makePayload({ callback_url: "https://app.example.com/cb" });
-    msgService.sendMessage.mockRejectedValueOnce(
-      new AppError({ code: "RATE_LIMITED", message: "slow down" }),
-    );
+  it("META_UNAVAILABLE in the last run: failed and told", async () => {
+    service.sendMessage.mockRejectedValueOnce(errors.metaUnavailable());
+    await processOutboundJob(await payload(), LAST);
+    expect(db.row!.status).toBe("failed");
+    expect(told()[0].error.code).toBe("META_UNAVAILABLE");
+  });
 
-    await expect(processOutboundJob(payload)).rejects.toMatchObject({ code: "RATE_LIMITED" });
-
-    expect(msgRepo.updateJobStatus).toHaveBeenNthCalledWith(2, payload.job_id, {
-      status: "queued",
-      lastError: "RATE_LIMITED: slow down",
-      completedAt: null,
+  it("the last run finds another one sending: not ended, and not said to have failed", async () => {
+    service.sendMessage.mockRejectedValueOnce(errors.idempotencyInProgress(2));
+    db.keyTaken = true;
+    db.record = {
+      requestHash: "h",
+      responseStatus: 409,
+      responseBodyJson: { error: { code: "IDEMPOTENCY_IN_PROGRESS" } },
+      createdAt: new Date(),
+    };
+    await expect(processOutboundJob(await payload(), LAST)).rejects.toMatchObject({
+      code: "IDEMPOTENCY_IN_PROGRESS",
     });
-    expect(undiciState.request).not.toHaveBeenCalled();
+    expect(db.row!.completedAt).toBeNull();
+    expect(callbacks.add).not.toHaveBeenCalled();
   });
 });
 
-// ---------------------------------------------------------------------------
-// Erros terminais → failed + callback (sem re-throw)
-// ---------------------------------------------------------------------------
-
-describe("processOutboundJob — erros terminais", () => {
-  it("META_REJECTED → failed + callback com error.code/message + sem re-throw", async () => {
-    const payload = await makePayload({
-      callback_url: "https://app.example.com/cb",
-      callback_secret: "shared-secret-xyz",
-    });
-    msgService.sendMessage.mockRejectedValueOnce(
-      new AppError({ code: "META_REJECTED", message: "invalid template" }),
-    );
-    undiciState.request.mockResolvedValueOnce({
-      statusCode: 200,
-      body: { dump: async () => undefined },
-    });
-
-    await expect(processOutboundJob(payload)).resolves.toBeUndefined();
-
-    expect(msgRepo.updateJobStatus).toHaveBeenNthCalledWith(
-      2,
-      payload.job_id,
-      expect.objectContaining({
-        status: "failed",
-        lastError: "META_REJECTED: invalid template",
-        completedAt: expect.any(Date),
-      }),
-    );
-    const completedAtArg = (msgRepo.updateJobStatus.mock.calls[1]![1] as { completedAt: unknown })
-      .completedAt;
-    expect(completedAtArg).toBeInstanceOf(Date);
-
-    // Callback recebe payload de falha com error code+message.
-    expect(undiciState.request).toHaveBeenCalledTimes(1);
-    const [, opts] = undiciState.request.mock.calls[0]! as [string, any];
-    const body = JSON.parse(opts.body);
-    expect(body).toEqual({
-      job_id: payload.job_id,
-      status: "failed",
-      channel: "whatsapp",
-      provider_message_id: null,
-      error: { code: "META_REJECTED", message: "invalid template" },
-    });
-    // HMAC presente.
-    const expected = nodeCreateHmac("sha256", "shared-secret-xyz").update(opts.body).digest("hex");
-    expect(opts.headers["x-bevox-signature-256"]).toBe(`sha256=${expected}`);
+describe("a run of a job that had other runs", () => {
+  it("already ended: not sent again, and told under the same name", async () => {
+    db.row = { ...db.row, status: "sent", providerMessageId: "wamid.B", completedAt: new Date() };
+    await processOutboundJob(await payload(), RUN);
+    expect(service.sendMessage).not.toHaveBeenCalled();
+    expect(told()[0]).toMatchObject({ status: "sent", provider_message_id: "wamid.B" });
+    expect(callbacks.add.mock.calls[0]![2]).toEqual({ jobId: JOB_ID });
+    expect(await endedAs()).toEqual([]);
   });
 
-  it("Erro genérico (Error puro) → code=INTERNAL, failed + callback + sem re-throw", async () => {
-    const payload = await makePayload({ callback_url: "https://app.example.com/cb" });
-    msgService.sendMessage.mockRejectedValueOnce(new Error("kaboom"));
-    undiciState.request.mockResolvedValueOnce({
-      statusCode: 200,
-      body: { dump: async () => undefined },
-    });
-
-    await expect(processOutboundJob(payload)).resolves.toBeUndefined();
-
-    expect(msgRepo.updateJobStatus).toHaveBeenNthCalledWith(
-      2,
-      payload.job_id,
-      expect.objectContaining({
-        status: "failed",
-        lastError: "INTERNAL: kaboom",
-        completedAt: expect.any(Date),
-      }),
-    );
-
-    const [, opts] = undiciState.request.mock.calls[0]! as [string, any];
-    expect(JSON.parse(opts.body)).toMatchObject({
-      status: "failed",
-      error: { code: "INTERNAL", message: "kaboom" },
-    });
+  it("sent, and the database refuses the end: thrown, never said to have failed", async () => {
+    service.sendMessage.mockResolvedValueOnce(sent);
+    repo.updateJobStatus.mockRejectedValueOnce(new Error("database away"));
+    await expect(processOutboundJob(await payload(), LAST)).rejects.toThrow("database away");
+    expect(db.row!.completedAt).toBeNull();
+    expect(repo.closeUnsentJob).not.toHaveBeenCalled();
   });
 
-  it("INVALID_INPUT → failed + callback + sem re-throw", async () => {
-    const payload = await makePayload({ callback_url: "https://app.example.com/cb" });
-    msgService.sendMessage.mockRejectedValueOnce(
-      new AppError({ code: "INVALID_INPUT", message: "tenant not found" }),
-    );
-    undiciState.request.mockResolvedValueOnce({
-      statusCode: 200,
-      body: { dump: async () => undefined },
-    });
-
-    await expect(processOutboundJob(payload)).resolves.toBeUndefined();
-
-    expect(msgRepo.updateJobStatus).toHaveBeenNthCalledWith(
-      2,
-      payload.job_id,
-      expect.objectContaining({
-        status: "failed",
-        lastError: "INVALID_INPUT: tenant not found",
-      }),
-    );
-    const [, opts] = undiciState.request.mock.calls[0]! as [string, any];
-    expect(JSON.parse(opts.body)).toMatchObject({
-      status: "failed",
-      error: { code: "INVALID_INPUT", message: "tenant not found" },
-    });
+  it("ran under the version that did not claim: nobody knows, and it is not sent", async () => {
+    await processOutboundJob(await payload(), { last: false, afterUnclaimed: true });
+    expect(service.sendMessage).not.toHaveBeenCalled();
+    expect(told()[0].error.code).toBe("SEND_OUTCOME_UNKNOWN");
   });
 });
 
-// ---------------------------------------------------------------------------
-// Callback delivery — best-effort
-// ---------------------------------------------------------------------------
-
-describe("processOutboundJob — callback best-effort", () => {
-  it("callback retorna non-2xx (503) → log warn, job status preservado, sem throw", async () => {
-    const payload = await makePayload({
-      callback_url: "https://app.example.com/cb",
-      callback_secret: "secret",
-    });
-    msgService.sendMessage.mockResolvedValueOnce({
-      message_id: "msg-1",
-      provider_message_id: "wamid.DDD",
-      channel: "whatsapp",
-      status: "sent",
-    });
-    undiciState.request.mockResolvedValueOnce({
-      statusCode: 503,
-      body: { dump: async () => undefined },
-    });
-
-    await expect(processOutboundJob(payload)).resolves.toBeUndefined();
-
-    // Status "sent" persistido ANTES do callback non-2xx.
-    expect(msgRepo.updateJobStatus).toHaveBeenLastCalledWith(
-      payload.job_id,
-      expect.objectContaining({ status: "sent", providerMessageId: "wamid.DDD" }),
-    );
+describe("endAbandonedJobs", () => {
+  const abandoned = async (over: Record<string, unknown> = {}) => {
+    const data = await payload(over);
+    return {
+      data,
+      failedReason: "job stalled more than allowable limit",
+      updateData: vi.fn(async () => {}),
+    };
+  };
+  const sweep = (...jobs: unknown[]) =>
+    endAbandonedJobs({ getFailed: async () => jobs } as unknown as Parameters<
+      typeof endAbandonedJobs
+    >[0]);
+  const record = (code: string, ageMs: number) => ({
+    requestHash: "h",
+    responseStatus: 409,
+    responseBodyJson: { error: { code } },
+    createdAt: new Date(Date.now() - ageMs),
   });
 
-  it("callback timeout/network (ECONNRESET) → engolido, sem throw, job status preservado", async () => {
-    const payload = await makePayload({
-      callback_url: "https://app.example.com/cb",
-      callback_secret: "secret",
-    });
-    msgService.sendMessage.mockResolvedValueOnce({
-      message_id: "msg-1",
-      provider_message_id: "wamid.EEE",
-      channel: "whatsapp",
-      status: "sent",
-    });
-    undiciState.request.mockRejectedValueOnce(new Error("ECONNRESET"));
-
-    await expect(processOutboundJob(payload)).resolves.toBeUndefined();
-
-    expect(msgRepo.updateJobStatus).toHaveBeenLastCalledWith(
-      payload.job_id,
-      expect.objectContaining({ status: "sent", providerMessageId: "wamid.EEE" }),
-    );
+  it("no run had its key: failed, told, and not looked at again", async () => {
+    const job = await abandoned();
+    await sweep(job);
+    expect(told()[0]).toMatchObject({ status: "failed", error: { code: "INTERNAL" } });
+    expect(job.updateData).toHaveBeenCalledWith({ ...job.data, ended: true });
   });
-});
 
-// ---------------------------------------------------------------------------
-// Ordem de operações
-// ---------------------------------------------------------------------------
+  it.each([
+    ["a run may still be sending", record("IDEMPOTENCY_IN_PROGRESS", 1_000), null],
+    ["the run died with it", record("IDEMPOTENCY_IN_PROGRESS", 60_000), "SEND_OUTCOME_UNKNOWN"],
+    ["the run did not know", record("SEND_OUTCOME_UNKNOWN", 0), "SEND_OUTCOME_UNKNOWN"],
+  ])("%s", async (_name, kept, code) => {
+    db.keyTaken = true;
+    db.record = kept;
+    const job = await abandoned();
+    await sweep(job);
+    expect(told().map((one) => one.error.code)).toEqual(code ? [code] : []);
+    expect(job.updateData).toHaveBeenCalledTimes(code ? 1 : 0);
+  });
 
-describe("processOutboundJob — ordem de operações", () => {
-  it("incrementAttempts e updateJobStatus(sending) chamados ANTES de sendMessage", async () => {
-    const payload = await makePayload();
-    const order: string[] = [];
-    msgRepo.incrementAttempts.mockImplementationOnce(async () => {
-      order.push("increment");
-    });
-    msgRepo.updateJobStatus.mockImplementationOnce(async (_id, patch: any) => {
-      order.push(`status:${patch.status}`);
-      return null;
-    });
-    msgRepo.updateJobStatus.mockImplementationOnce(async (_id, patch: any) => {
-      order.push(`status:${patch.status}`);
-      return null;
-    });
-    msgService.sendMessage.mockImplementationOnce(async () => {
-      order.push("send");
-      return {
-        message_id: "msg-1",
-        provider_message_id: "wamid.FFF",
-        channel: "whatsapp",
-        status: "sent",
-      };
-    });
+  it("the run had sent it: sent", async () => {
+    db.keyTaken = true;
+    db.record = {
+      requestHash: "h",
+      responseStatus: 200,
+      responseBodyJson: { provider_message_id: "wamid.C" },
+      createdAt: new Date(),
+    };
+    await sweep(await abandoned());
+    expect(told()[0]).toMatchObject({ status: "sent", provider_message_id: "wamid.C" });
+  });
 
-    await processOutboundJob(payload);
+  it("leaves alone what it has ended and what is of the version before", async () => {
+    await sweep(await abandoned({ ended: true }), await abandoned({ claims: undefined }));
+    expect(db.row!.completedAt).toBeNull();
+    expect(callbacks.add).not.toHaveBeenCalled();
+  });
 
-    expect(order).toEqual(["increment", "status:sending", "send", "status:sent"]);
+  it("one that fails does not stop the others", async () => {
+    callbacks.add.mockRejectedValueOnce(new Error("redis away"));
+    const [first, second] = [await abandoned(), await abandoned()];
+    await sweep(first, second);
+    expect(first.updateData).not.toHaveBeenCalled();
+    expect(second.updateData).toHaveBeenCalled();
+  });
+
+  it("counts the jobs that should have ended", async () => {
+    repo.countJobsNotEnded.mockResolvedValueOnce(3);
+    await sweep();
+    expect((await outboundJobsNotEnded.get()).values[0]!.value).toBe(3);
   });
 });

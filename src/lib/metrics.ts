@@ -47,6 +47,16 @@ export const metaRequestDuration = new Histogram({
   registers: [registry],
 });
 
+/**
+ * Sendings that ended with nobody knowing whether Meta took the message. They
+ * are answered 409, so the alert on 5xx does not see them: this counter does.
+ */
+export const sendOutcomeUnknownTotal = new Counter({
+  name: "bevox_meta_api_send_outcome_unknown_total",
+  help: "Envios em que não se sabe se a Meta aceitou a mensagem",
+  registers: [registry],
+});
+
 // ---------------------------------------------------------------------------
 // BullMQ
 // ---------------------------------------------------------------------------
@@ -55,6 +65,26 @@ export const queueSize = new Gauge({
   name: "bevox_meta_api_queue_size",
   help: "Tamanho atual da fila (waiting + active)",
   labelNames: ["queue"],
+  registers: [registry],
+});
+
+export const outboundJobsEndedTotal = new Counter({
+  name: "bevox_meta_api_outbound_jobs_ended_total",
+  help: "Jobs de envio terminados, por fim",
+  labelNames: ["outcome"], // sent | failed | unknown
+  registers: [registry],
+});
+
+export const outboundJobsNotEnded = new Gauge({
+  name: "bevox_meta_api_outbound_jobs_not_ended",
+  help: "Jobs de envio criados há mais de uma hora que ainda não terminaram",
+  registers: [registry],
+});
+
+export const outboundCallbackTotal = new Counter({
+  name: "bevox_meta_api_outbound_callback_total",
+  help: "Callbacks de jobs de envio por outcome",
+  labelNames: ["outcome"], // delivered | failed (será repetido) | given_up
   registers: [registry],
 });
 
@@ -96,7 +126,7 @@ export const metaWebhookReceivedTotal = new Counter({
  * A6 fix (audit 2026-06-02): pipeline de processamento (pós-HMAC) também
  * estava cego. Cada evento decomposto do payload entra em UM destes outcomes:
  *   - `persisted`: InboundEvent gravado com tenant resolvido.
- *   - `deduplicated`: meta_event_id já visto na janela TTL (24h Redis).
+ *   - `deduplicated`: evento já gravado (a Meta repetiu); as entregas em falta são enfileiradas.
  *   - `orphan`: persistido mas sem tenant resolvido (WABA/IG desconhecido).
  *
  * Permite alerting em surges de dedup (Meta replayed?) ou orphans (config

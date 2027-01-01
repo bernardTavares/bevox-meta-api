@@ -14,9 +14,11 @@
  * Em rotas que querem idempotência, registrar:
  *
  *   { preHandler: [app.requireAuth({...}), app.requireIdempotency()] }
+ *
+ * A route that delivers a message uses `requireIdempotency({ claims: true })`:
+ * it claims the key itself before the message leaves, and settles it, so
+ * nothing is stored here. See `src/modules/idempotency/service.ts`.
  */
-
-import { createHash } from "node:crypto";
 
 import fp from "fastify-plugin";
 import type {
@@ -29,36 +31,32 @@ import type {
 
 import { errors } from "@/lib/errors.js";
 import { findIdempotencyRecord, saveIdempotencyRecord } from "@/modules/idempotency/repository.js";
+import { answerOf, hashBody, TTL_MS, type Claim } from "@/modules/idempotency/service.js";
 
 interface IdempotencyState {
   key: string;
   bodyHash: string;
 }
 
+export interface RequireIdempotencyOptions {
+  /** The handler claims the key and settles it: `req.idempotencyClaim`. */
+  claims?: boolean;
+}
+
 declare module "fastify" {
   interface FastifyRequest {
     idempotencyState?: IdempotencyState;
+    idempotencyClaim?: Claim;
   }
   interface FastifyInstance {
-    requireIdempotency: () => preHandlerHookHandler;
+    requireIdempotency: (opts?: RequireIdempotencyOptions) => preHandlerHookHandler;
   }
 }
 
-const TTL_MS = 24 * 60 * 60 * 1000;
 const MUTATION_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 // ASCII subset deliberadamente conservador. Aceita base64url, ULID, UUID,
 // path-like idempotency keys.
 const KEY_PATTERN = /^[A-Za-z0-9._\-:/=+]{1,128}$/;
-
-function hashBody(body: unknown): string {
-  const serialized = body === undefined || body === null ? "" : JSON.stringify(body);
-  return createHash("sha256").update(serialized).digest("hex");
-}
-
-function parseStoredBody(value: unknown): unknown {
-  // jsonb sai como objeto JS; nada a fazer.
-  return value;
-}
 
 function serializePayloadForStore(payload: unknown): unknown | null {
   if (typeof payload === "string") {
@@ -76,7 +74,11 @@ function serializePayloadForStore(payload: unknown): unknown | null {
   return null;
 }
 
-async function preHandler(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+async function checkKey(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  opts: RequireIdempotencyOptions,
+): Promise<void> {
   if (!MUTATION_METHODS.has(req.method)) return;
 
   if (!req.auth) {
@@ -99,26 +101,28 @@ async function preHandler(req: FastifyRequest, reply: FastifyReply): Promise<voi
   const now = new Date();
 
   if (existing && existing.expiresAt > now) {
-    if (existing.requestHash !== bodyHash) {
-      throw errors.idempotencyConflict(key, {
-        reason: "request_hash_mismatch",
-      });
-    }
-    // Replay
-    void reply
-      .status(existing.responseStatus)
-      .header("idempotent-replay", "true")
-      .send(parseStoredBody(existing.responseBodyJson));
+    const stored = answerOf(existing, bodyHash);
+    void reply.status(stored.status).header("idempotent-replay", "true").send(stored.body);
     return;
   }
 
+  if (opts.claims) {
+    req.idempotencyClaim = { appId, key, requestHash: bodyHash };
+    return;
+  }
   req.idempotencyState = { key, bodyHash };
 }
 
 const plugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   app.decorateRequest("idempotencyState", undefined);
+  app.decorateRequest("idempotencyClaim", undefined);
 
-  app.decorate("requireIdempotency", (): preHandlerHookHandler => preHandler);
+  app.decorate(
+    "requireIdempotency",
+    (opts: RequireIdempotencyOptions = {}): preHandlerHookHandler =>
+      async (req, reply) =>
+        checkKey(req, reply, opts),
+  );
 
   // Hook global de save: roda em toda resposta; é no-op quando não há state.
   app.addHook("onSend", async (req, reply, payload) => {

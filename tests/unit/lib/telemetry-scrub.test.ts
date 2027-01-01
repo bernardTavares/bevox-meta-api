@@ -6,7 +6,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { scrubSentryEvent } from "@/lib/telemetry.js";
+import { scrubSentryEvent, withoutDatabaseWords } from "@/lib/telemetry.js";
 
 const FAKE_JWT =
   "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9" +
@@ -72,5 +72,39 @@ describe("scrubSentryEvent — Sentry beforeSend", () => {
     const ev: Record<string, unknown> = { event_id: "abc-123", level: "error" };
     const out = scrubSentryEvent(ev);
     expect(out).toEqual({ event_id: "abc-123", level: "error" });
+  });
+});
+
+describe("withoutDatabaseWords — traces", () => {
+  it("the server's words leave the spans of Postgres, and only those", () => {
+    const exported: Array<{
+      instrumentationScope: { name: string };
+      status: { message?: string };
+    }> = [];
+    const exporter = withoutDatabaseWords({
+      export: (spans: typeof exported, done: () => void) => {
+        exported.push(...spans);
+        done();
+      },
+    });
+    let done = false;
+    const words = 'invalid input syntax for type uuid: "5500000000777"';
+    exporter.export(
+      [
+        {
+          instrumentationScope: { name: "@opentelemetry/instrumentation-pg" },
+          status: { message: words },
+        },
+        { instrumentationScope: { name: "another" }, status: { message: "kept" } },
+        { instrumentationScope: { name: "@opentelemetry/instrumentation-pg" }, status: {} },
+      ],
+      () => (done = true),
+    );
+    expect(exported.map((span) => span.status.message)).toEqual([
+      "database error",
+      "kept",
+      undefined,
+    ]);
+    expect(done).toBe(true);
   });
 });

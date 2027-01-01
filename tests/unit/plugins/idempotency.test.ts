@@ -1,4 +1,4 @@
-import { generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 
 import { SignJWT, importPKCS8 } from "jose";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -337,5 +337,46 @@ describe("idempotency — não persiste em erro", () => {
     });
     expect(r1.statusCode).toBe(500);
     expect(saveRecordSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("a key claimed by a route that delivers messages", () => {
+  const stored = (code: string, ageMs: number, body: unknown = {}) =>
+    idemStore.set(`${APP_ID}:k-claimed`, {
+      appId: APP_ID,
+      key: "k-claimed",
+      requestHash: createHash("sha256").update(JSON.stringify(body)).digest("hex"),
+      responseStatus: 409,
+      responseBodyJson: { error: { code, message: "m" } },
+      createdAt: new Date(Date.now() - ageMs),
+      expiresAt: new Date(Date.now() + 60_000),
+    } as never);
+  const post = async () =>
+    app.inject({
+      method: "POST",
+      url: "/__test/mutate",
+      headers: { authorization: `Bearer ${await bearerToken()}`, "idempotency-key": "k-claimed" },
+      payload: {},
+    });
+
+  it.each([
+    ["IDEMPOTENCY_IN_PROGRESS", 0, "IDEMPOTENCY_IN_PROGRESS"],
+    ["IDEMPOTENCY_IN_PROGRESS", 31_000, "IDEMPOTENCY_IN_PROGRESS"],
+    ["IDEMPOTENCY_IN_PROGRESS", 41_000, "SEND_OUTCOME_UNKNOWN"],
+    ["SEND_OUTCOME_UNKNOWN", 0, "SEND_OUTCOME_UNKNOWN"],
+  ])("%s for %i ms answers 409 %s", async (code, ageMs, answer) => {
+    stored(code, ageMs);
+    const res = await post();
+    expect(res.statusCode).toBe(409);
+    expect(res.json().error).toMatchObject({ code: answer, request_id: expect.any(String) });
+    expect(res.headers["retry-after"]).toBe(answer === "IDEMPOTENCY_IN_PROGRESS" ? "2" : undefined);
+    expect(handlerCallCount).toBe(0);
+  });
+
+  it("another body is the 422 of always", async () => {
+    stored("SEND_OUTCOME_UNKNOWN", 0, { other: true });
+    const res = await post();
+    expect(res.statusCode).toBe(422);
+    expect(res.json().error.code).toBe("IDEMPOTENCY_CONFLICT");
   });
 });

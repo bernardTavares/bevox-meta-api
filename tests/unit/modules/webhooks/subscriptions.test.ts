@@ -54,6 +54,9 @@ vi.mock("@/lib/queues.js", () => ({
   }),
   getOutboundQueue: () => ({ add: queueAdd.fn }),
   getWebhookDeliveryQueue: () => ({ add: queueAdd.fn }),
+  whenQueued: async (adding: Array<Promise<unknown>>) => {
+    await Promise.all(adding);
+  },
   closeQueues: async () => {},
   __resetQueuesForTests: () => {},
 }));
@@ -132,7 +135,7 @@ const subRepo = vi.hoisted(() => ({
   listSubscriptionsByApp: vi.fn(),
   setSubscriptionStatus: vi.fn(),
   listDeadLetterDeliveries: vi.fn(),
-  resetDeliveryForReplay: vi.fn(),
+  replayDelivery: vi.fn(),
   findOrCreateDelivery: vi.fn(),
   updateDeliveryAttempt: vi.fn(),
 }));
@@ -207,7 +210,10 @@ beforeEach(() => {
   subRepo.listSubscriptionsByApp.mockResolvedValue([]);
   subRepo.setSubscriptionStatus.mockResolvedValue(null);
   subRepo.listDeadLetterDeliveries.mockResolvedValue([]);
-  subRepo.resetDeliveryForReplay.mockResolvedValue(undefined);
+  subRepo.replayDelivery.mockImplementation(async (_id: string, queue: () => Promise<void>) => {
+    await queue();
+    return true;
+  });
 });
 
 afterEach(() => {
@@ -387,7 +393,7 @@ describe("POST /admin/subscriptions/:id/replay", () => {
     });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({ subscription_id: subId, replayed: 2 });
-    expect(subRepo.resetDeliveryForReplay).toHaveBeenCalledTimes(2);
+    expect(subRepo.replayDelivery).toHaveBeenCalledTimes(2);
     expect(queueAdd.fn).toHaveBeenCalledTimes(2);
   });
 

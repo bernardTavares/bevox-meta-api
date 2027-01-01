@@ -1,4 +1,4 @@
-import { generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 
 import { SignJWT, importPKCS8 } from "jose";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -79,11 +79,15 @@ const idem = vi.hoisted(() => {
       const k = `${input.appId}:${input.key}`;
       if (!store.has(k)) store.set(k, input);
     }),
+    claimSpy: vi.fn(async (_claim: unknown) => true),
+    endClaimSpy: vi.fn(async (_claim: unknown, _end: unknown) => {}),
   };
 });
 vi.mock("@/modules/idempotency/repository.js", () => ({
   findIdempotencyRecord: idem.findRecordSpy,
   saveIdempotencyRecord: idem.saveRecordSpy,
+  claimRecord: idem.claimSpy,
+  endClaim: idem.endClaimSpy,
 }));
 
 vi.mock("@/modules/tenants/repository.js", () => ({
@@ -156,10 +160,10 @@ vi.mock("@/modules/ig/repository.js", () => ({
 }));
 
 const msgRepo = vi.hoisted(() => ({
-  insert: vi.fn(),
+  settle: vi.fn(async (_job: any, _end: unknown) => {}),
 }));
 vi.mock("@/modules/messages/repository.js", () => ({
-  insertOutboundJob: msgRepo.insert,
+  settleSend: msgRepo.settle,
 }));
 
 const fakeMeta = {
@@ -238,10 +242,6 @@ beforeEach(() => {
     },
   ]);
   phoneRepo.findByMetaId.mockResolvedValue(null);
-  msgRepo.insert.mockImplementation(async (input: any) => ({
-    id: uuidv7(),
-    ...input,
-  }));
   fakeMeta.sendWhatsAppMessage.mockResolvedValue({ provider_message_id: "wamid.fake" });
 });
 
@@ -284,7 +284,9 @@ describe("POST /v1/messages — WhatsApp text", () => {
       }),
     );
 
-    const insertCall = msgRepo.insert.mock.calls[0]![0];
+    const [insertCall, end] = msgRepo.settle.mock.calls[0]!;
+    expect(end).toMatchObject({ kind: "completed", status: 200, body });
+    expect(body.message_id).toBe(insertCall.id);
     expect(insertCall.status).toBe("sent");
     expect(insertCall.providerMessageId).toBe("wamid.fake");
     // Audit payload deve ter PII redacted (text.body NÃO deve aparecer cru;
@@ -407,9 +409,82 @@ describe("POST /v1/messages — falhas", () => {
     expect(res.statusCode).toBe(422);
     expect(res.json().error.code).toBe("META_REJECTED");
     // OutboundJob foi persistido como failed
-    const lastInsert = msgRepo.insert.mock.calls[msgRepo.insert.mock.calls.length - 1]![0];
+    const [lastInsert, end] = msgRepo.settle.mock.calls.at(-1)!;
+    expect(end).toEqual({ kind: "free" });
     expect(lastInsert.status).toBe("failed");
     expect(lastInsert.lastError).toContain("Meta");
+  });
+
+  const post = async (key: string) =>
+    app.inject({
+      method: "POST",
+      url: "/v1/messages",
+      headers: {
+        authorization: `Bearer ${await token("messages:write")}`,
+        "x-tenant-id": TENANT_ID,
+        "idempotency-key": key,
+      },
+      payload: { channel: "whatsapp", to: "5511", type: "text", content: { body: "x" } },
+    });
+
+  it.each([
+    ["the client does not know", "unknown"],
+    ["an error nobody foresaw", "unforeseen"],
+  ])("%s → 409 SEND_OUTCOME_UNKNOWN and the key is never freed", async (_name, which) => {
+    const { errors } = await import("@/lib/errors.js");
+    fakeMeta.sendWhatsAppMessage.mockRejectedValueOnce(
+      which === "unknown" ? errors.sendOutcomeUnknown() : new TypeError("broke"),
+    );
+    const res = await post(`msg-${which}`);
+    expect(res.statusCode).toBe(409);
+    expect(res.json().error.code).toBe("SEND_OUTCOME_UNKNOWN");
+    const [job, end] = msgRepo.settle.mock.calls[0]!;
+    expect(end).toEqual({ kind: "unknown" });
+    expect(job).toMatchObject({ status: "failed", providerMessageId: null });
+    expect(job.lastError).toMatch(/^SEND_OUTCOME_UNKNOWN: /);
+  });
+
+  it("no connection to Meta → 502 and the key is free", async () => {
+    const { errors } = await import("@/lib/errors.js");
+    fakeMeta.sendWhatsAppMessage.mockRejectedValueOnce(errors.metaUnavailable());
+    const res = await post("msg-down");
+    expect(res.statusCode).toBe(502);
+    expect(msgRepo.settle.mock.calls[0]![1]).toEqual({ kind: "free" });
+  });
+
+  it("Meta took it and it cannot be recorded → still says sent", async () => {
+    msgRepo.settle.mockRejectedValueOnce(new Error("database gone"));
+    const res = await post("msg-unrecorded");
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ status: "sent", provider_message_id: "wamid.fake" });
+  });
+
+  it("the key was taken meanwhile → Meta is not called, and the answer is of who took it", async () => {
+    idem.claimSpy.mockResolvedValueOnce(false);
+    idem.findRecordSpy.mockResolvedValueOnce(null).mockImplementationOnce(async () => ({
+      key: "msg-raced",
+      requestHash: createHash("sha256")
+        .update(
+          JSON.stringify({ channel: "whatsapp", to: "5511", type: "text", content: { body: "x" } }),
+        )
+        .digest("hex"),
+      responseStatus: 200,
+      responseBodyJson: { message_id: "of-the-other", status: "sent" },
+      createdAt: new Date(),
+      expiresAt: new Date(Date.now() + 60_000),
+    }));
+    const res = await post("msg-raced");
+    expect(res.statusCode).toBe(200);
+    expect(res.headers["idempotent-replay"]).toBe("true");
+    expect(res.json().message_id).toBe("of-the-other");
+    expect(fakeMeta.sendWhatsAppMessage).not.toHaveBeenCalled();
+  });
+
+  it("the key cannot be claimed (database gone) → Meta is not called", async () => {
+    idem.claimSpy.mockRejectedValueOnce(new Error("database gone"));
+    const res = await post("msg-unclaimed");
+    expect(res.statusCode).toBe(500);
+    expect(fakeMeta.sendWhatsAppMessage).not.toHaveBeenCalled();
   });
 
   it("tenant sem WABA ativa → 409", async () => {

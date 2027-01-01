@@ -304,6 +304,77 @@ async function metaPost(
   return respBody;
 }
 
+/** What the network says when no connection was made, so no request left. */
+const NEVER_CONNECTED: ReadonlySet<string> = new Set([
+  "UND_ERR_CONNECT_TIMEOUT",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+]);
+
+function neverConnected(err: unknown): boolean {
+  // Several addresses were tried: none may have connected.
+  if (err instanceof AggregateError && err.errors.length > 0) {
+    return err.errors.every(neverConnected);
+  }
+  if (!(err instanceof Error)) return false;
+  const { code, syscall } = err as NodeJS.ErrnoException;
+  return syscall === "connect" || (code !== undefined && NEVER_CONNECTED.has(code));
+}
+
+/**
+ * Meta's codes that speak of its own failure, not of the message: "possible
+ * server error", "temporary downtime", "unknown error". Its documentation does
+ * not say that nothing was sent, whatever the HTTP status they come with.
+ */
+const META_FAILED_CODES: ReadonlySet<number> = new Set([1, 2, 131000, 131016, 133004, 135000]);
+
+/** Whether this answer is Meta refusing the message, the only answer that proves it was not sent. */
+function refusedByMeta(status: number, body: unknown): boolean {
+  if (status < 400 || status >= 500 || status === 408) return false;
+  const code = (body as MetaErrorBody | null)?.error?.code;
+  return typeof code === "number" && !META_FAILED_CODES.has(code);
+}
+
+/**
+ * A POST that delivers a message to a person. Unlike `metaPost`, its errors
+ * tell what is known of the message, and the caller relies on it:
+ *
+ *  - `META_REJECTED`: Meta refused it, nothing was sent;
+ *  - `META_UNAVAILABLE`: no connection was made, nothing was sent;
+ *  - `SEND_OUTCOME_UNKNOWN`: everything else. The request left, and what came
+ *    back does not say what Meta did with it.
+ */
+async function metaSend(
+  path: string,
+  body: Record<string, unknown>,
+  accessToken: string,
+): Promise<unknown> {
+  const url = new URL(`${META_GRAPH_HOST}/${env().META_GRAPH_API_VERSION}${path}`);
+  const res = await request(url, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify(body),
+    headersTimeout: REQUEST_TIMEOUT_MS,
+    bodyTimeout: REQUEST_TIMEOUT_MS,
+  }).catch((err: unknown) => {
+    if (neverConnected(err)) throw errors.metaUnavailable(err, { meta_endpoint: path });
+    throw errors.sendOutcomeUnknown(err, { meta_endpoint: path });
+  });
+  const respBody = (await res.body.json().catch(() => null)) as unknown;
+  if (refusedByMeta(res.statusCode, respBody)) mapMetaError(res.statusCode, respBody, path);
+  if (res.statusCode < 200 || res.statusCode >= 300 || respBody === null) {
+    throw errors.sendOutcomeUnknown(undefined, {
+      meta_endpoint: path,
+      meta_status: res.statusCode,
+      meta_code: (respBody as MetaErrorBody | null)?.error?.code,
+    });
+  }
+  return respBody;
+}
+
 class UndiciMetaOAuthClient implements MetaOAuthClient {
   async exchangeCode(code: string, redirectUri?: string): Promise<ExchangeCodeResult> {
     const cfg = env();
@@ -640,12 +711,12 @@ class UndiciMetaOAuthClient implements MetaOAuthClient {
     accessToken: string,
     body: Record<string, unknown>,
   ): Promise<MetaSendResult> {
-    const resp = (await metaPost(`/${phoneId}/messages`, body, accessToken)) as {
+    const resp = (await metaSend(`/${phoneId}/messages`, body, accessToken)) as {
       messages?: Array<{ id?: string }>;
     };
     const id = resp.messages?.[0]?.id;
     if (!id) {
-      throw errors.metaRejected("WhatsApp send returned no message id", {});
+      throw errors.sendOutcomeUnknown(undefined, { reason: "no_message_id" });
     }
     return { provider_message_id: id };
   }
@@ -655,11 +726,11 @@ class UndiciMetaOAuthClient implements MetaOAuthClient {
     accessToken: string,
     body: Record<string, unknown>,
   ): Promise<MetaSendResult> {
-    const resp = (await metaPost(`/${igId}/messages`, body, accessToken)) as {
+    const resp = (await metaSend(`/${igId}/messages`, body, accessToken)) as {
       message_id?: string;
     };
     if (!resp.message_id) {
-      throw errors.metaRejected("Instagram send returned no message_id", {});
+      throw errors.sendOutcomeUnknown(undefined, { reason: "no_message_id" });
     }
     return { provider_message_id: resp.message_id };
   }

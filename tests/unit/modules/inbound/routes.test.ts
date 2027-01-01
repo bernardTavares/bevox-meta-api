@@ -10,6 +10,7 @@ import {
   metaWebhookProcessedTotal,
   metaWebhookReceivedTotal,
 } from "@/lib/metrics.js";
+import type * as QueuesModule from "@/lib/queues.js";
 import { uuidv7 } from "@/lib/uuid.js";
 
 /** Soma o counter para um outcome específico (0 se ausente). */
@@ -70,18 +71,8 @@ const queueAdd = vi.hoisted(() => ({
 const mediaQueueAdd = vi.hoisted(() => ({
   fn: vi.fn(async (_n: string, _p: unknown, _o?: unknown) => undefined),
 }));
-vi.mock("@/lib/queues.js", () => ({
-  OUTBOUND_QUEUE: "outbound-meta",
-  WEBHOOK_DELIVERY_QUEUE: "webhook-delivery",
-  MEDIA_DOWNLOAD_QUEUE: "media-download",
-  DEFAULT_JOB_OPTIONS: {},
-  WEBHOOK_BACKOFF_STRATEGY: "bevox-prd-10-2",
-  WEBHOOK_BACKOFF_SCHEDULE_MS: [0, 30_000, 120_000, 600_000, 3_600_000, 21_600_000],
-  getWebhookBackoffDelay: (_n: number) => 0,
-  webhookDeliveryJobOptions: () => ({
-    attempts: 8,
-    backoff: { type: "bevox-prd-10-2" },
-  }),
+vi.mock("@/lib/queues.js", async () => ({
+  ...(await vi.importActual<typeof QueuesModule>("@/lib/queues.js")),
   getOutboundQueue: () => ({ add: queueAdd.fn }),
   getWebhookDeliveryQueue: () => ({ add: queueAdd.fn }),
   getMediaDownloadQueue: () => ({ add: mediaQueueAdd.fn }),
@@ -89,6 +80,12 @@ vi.mock("@/lib/queues.js", () => ({
     // no-op
   },
   __resetQueuesForTests: () => {},
+}));
+
+vi.mock("@/lib/event-bus.js", () => ({
+  publishEvent: vi.fn(async () => {}),
+  createEventSubscriber: vi.fn(),
+  closeEventBus: async () => {},
 }));
 
 vi.mock("@/modules/apps/repository.js", () => ({
@@ -134,10 +131,7 @@ vi.mock("@/modules/ig/repository.js", () => ({
   disconnectIg: vi.fn(),
 }));
 
-const inboundRepo = vi.hoisted(() => ({
-  insertInboundEvent: vi.fn(),
-  listActiveSubscriptions: vi.fn(),
-}));
+const inboundRepo = vi.hoisted(() => ({ storeInboundEvent: vi.fn() }));
 vi.mock("@/modules/inbound/repository.js", () => inboundRepo);
 
 let app: Awaited<ReturnType<typeof buildServer>>;
@@ -161,13 +155,13 @@ afterAll(async () => {
 beforeEach(() => {
   redisState.kv.clear();
   __resetMetricsForTests();
-  inboundRepo.insertInboundEvent.mockImplementation(async (input: any) => ({
-    id: uuidv7(),
-    ...input,
-    receivedAt: new Date(),
-    dispatchedAt: null,
-  }));
-  inboundRepo.listActiveSubscriptions.mockResolvedValue([]);
+  const kept = new Map<string, unknown>();
+  inboundRepo.storeInboundEvent.mockImplementation(async (input: any) => {
+    const known = kept.get(input.metaEventId);
+    const event = known ?? { id: uuidv7(), ...input, receivedAt: new Date(), dispatchedAt: null };
+    kept.set(input.metaEventId, event);
+    return { event, created: !known, toDeliver: [] };
+  });
 });
 
 afterEach(() => {
@@ -237,24 +231,12 @@ describe("POST /webhooks/meta — HMAC", () => {
 
 describe("POST /webhooks/meta — processing", () => {
   it("WhatsApp messages → persiste InboundEvent message.received e enfileira deliveries", async () => {
-    inboundRepo.listActiveSubscriptions.mockResolvedValueOnce([
-      {
-        id: uuidv7(),
-        appId: APP_ID,
-        tenantId: TENANT_ID,
-        url: "https://app.example.com/in",
-        eventTypesFilter: [],
-        status: "active",
-        secretCiphertext: Buffer.from(""),
-        secretDekCiphertext: Buffer.from(""),
-        secretDekKeyId: "",
-        secretEncryptionContext: {},
-        secretAlgo: "",
-        secretNonce: Buffer.from(""),
-        secretAuthTag: Buffer.from(""),
-        createdAt: new Date(),
-      },
-    ]);
+    const subscriptionId = uuidv7();
+    inboundRepo.storeInboundEvent.mockImplementationOnce(async (input: any) => ({
+      event: { id: "event-1", ...input, receivedAt: new Date() },
+      created: true,
+      toDeliver: [{ subscriptionId, status: "pending" }],
+    }));
     const payload = {
       object: "whatsapp_business_account",
       entry: [
@@ -283,7 +265,7 @@ describe("POST /webhooks/meta — processing", () => {
     expect(r.events_persisted).toBe(1);
     expect(r.deliveries_enqueued).toBe(1);
 
-    const insertArgs = inboundRepo.insertInboundEvent.mock.calls[0]![0];
+    const insertArgs = inboundRepo.storeInboundEvent.mock.calls[0]![0];
     expect(insertArgs.eventType).toBe("message.received");
     expect(insertArgs.appId).toBe(APP_ID);
     expect(insertArgs.tenantId).toBe(TENANT_ID);
@@ -292,7 +274,7 @@ describe("POST /webhooks/meta — processing", () => {
     expect(queueAdd.fn).toHaveBeenCalledWith(
       "deliver",
       expect.objectContaining({ event_type: "message.received" }),
-      expect.objectContaining({ jobId: expect.any(String) }),
+      expect.objectContaining({ jobId: `${subscriptionId}-event-1` }),
     );
   });
 
@@ -328,7 +310,7 @@ describe("POST /webhooks/meta — processing", () => {
     expect(res.statusCode).toBe(200);
     expect(res.json().events_persisted).toBe(1);
 
-    const insertArgs = inboundRepo.insertInboundEvent.mock.calls[0]![0];
+    const insertArgs = inboundRepo.storeInboundEvent.mock.calls[0]![0];
     // Conteúdo da mensagem DEVE chegar intacto aos consumidores (bug fix).
     expect(insertArgs.payloadJson.messages[0].text.body).toBe("olá quero agendar");
     expect(insertArgs.payloadJson.contacts[0].profile.name).toBe("João");
@@ -374,7 +356,7 @@ describe("POST /webhooks/meta — processing", () => {
     expect(res.json().events_persisted).toBe(1);
 
     // Media DEVE estar no payloadJson PERSISTIDO (worker re-lê do DB).
-    const insertArgs = inboundRepo.insertInboundEvent.mock.calls[0]![0];
+    const insertArgs = inboundRepo.storeInboundEvent.mock.calls[0]![0];
     expect(insertArgs.payloadJson.media).toEqual([
       {
         media_key: "MEDIA-ID-123",
@@ -413,7 +395,7 @@ describe("POST /webhooks/meta — processing", () => {
     });
     expect(res.statusCode).toBe(200);
 
-    const insertArgs = inboundRepo.insertInboundEvent.mock.calls[0]![0];
+    const insertArgs = inboundRepo.storeInboundEvent.mock.calls[0]![0];
     expect(insertArgs.payloadJson.media).toBeUndefined();
     expect(mediaQueueAdd.fn).not.toHaveBeenCalled();
   });
@@ -446,7 +428,7 @@ describe("POST /webhooks/meta — processing", () => {
     });
     expect(res.statusCode).toBe(200);
     // Media ainda é persistida no payload (para investigação), mas sem download.
-    const insertArgs = inboundRepo.insertInboundEvent.mock.calls[0]![0];
+    const insertArgs = inboundRepo.storeInboundEvent.mock.calls[0]![0];
     expect(insertArgs.payloadJson.media).toBeDefined();
     expect(mediaQueueAdd.fn).not.toHaveBeenCalled();
   });
@@ -474,7 +456,7 @@ describe("POST /webhooks/meta — processing", () => {
       payload: body,
     });
     expect(res.statusCode).toBe(200);
-    expect(inboundRepo.insertInboundEvent.mock.calls[0]![0].eventType).toBe(
+    expect(inboundRepo.storeInboundEvent.mock.calls[0]![0].eventType).toBe(
       "message.status_updated",
     );
   });
@@ -501,8 +483,6 @@ describe("POST /webhooks/meta — processing", () => {
     expect(r1.json().events_persisted).toBe(1);
     expect(r2.json().events_persisted).toBe(0);
     expect(r2.json().events_deduplicated).toBe(1);
-    // Insert chamado apenas 1x.
-    expect(inboundRepo.insertInboundEvent).toHaveBeenCalledTimes(1);
   });
 
   it("WABA órfã (não casa com nenhum tenant) → persiste sem app/tenant, sem deliveries", async () => {
@@ -527,46 +507,7 @@ describe("POST /webhooks/meta — processing", () => {
     expect(res.statusCode).toBe(200);
     expect(res.json().events_persisted).toBe(1);
     expect(res.json().deliveries_enqueued).toBe(0);
-    expect(inboundRepo.insertInboundEvent.mock.calls[0]![0].appId).toBeNull();
-  });
-
-  it("event_types_filter exclui eventType → não enfileira", async () => {
-    inboundRepo.listActiveSubscriptions.mockResolvedValueOnce([
-      {
-        id: uuidv7(),
-        appId: APP_ID,
-        tenantId: TENANT_ID,
-        url: "https://x",
-        eventTypesFilter: ["message.status_updated"], // só status, não received
-        status: "active",
-        secretCiphertext: Buffer.from(""),
-        secretDekCiphertext: Buffer.from(""),
-        secretDekKeyId: "",
-        secretEncryptionContext: {},
-        secretAlgo: "",
-        secretNonce: Buffer.from(""),
-        secretAuthTag: Buffer.from(""),
-        createdAt: new Date(),
-      },
-    ]);
-    const payload = {
-      object: "whatsapp_business_account",
-      entry: [
-        {
-          id: "WABA-1",
-          changes: [{ field: "messages", value: { messages: [{ id: "wamid.x", type: "text" }] } }],
-        },
-      ],
-    };
-    const body = JSON.stringify(payload);
-    const res = await app.inject({
-      method: "POST",
-      url: "/webhooks/meta",
-      headers: { "content-type": "application/json", "x-hub-signature-256": sign(body) },
-      payload: body,
-    });
-    expect(res.statusCode).toBe(200);
-    expect(queueAdd.fn).not.toHaveBeenCalled();
+    expect(inboundRepo.storeInboundEvent.mock.calls[0]![0].appId).toBeNull();
   });
 });
 

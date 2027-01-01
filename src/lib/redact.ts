@@ -88,6 +88,7 @@ export interface SerializedError {
 
 interface ErrorLike {
   name?: string;
+  type?: string;
   message?: string;
   stack?: string;
   code?: unknown;
@@ -122,7 +123,8 @@ export function serializeErrorRedacted(err: unknown): SerializedError {
   }
 
   const serialized: SerializedError = {
-    type: err.name ?? "Error",
+    // An error already serialized keeps its type.
+    type: err.name ?? err.type ?? "Error",
     message:
       typeof err.message === "string"
         ? (redactStringSecrets(err.message) as string)

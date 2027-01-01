@@ -31,9 +31,11 @@ Toda falha (4xx, 5xx) retorna JSON canônico:
 | `INVALID_INPUT` | 400 | Body/query/header com schema inválido. | Bug do consumidor. `details` traz campo + razão. |
 | `NOT_FOUND` | 404 | Recurso não existe (ou não pertence ao seu app — meta-api não diferencia para evitar enumeração). | Tratar como ausente; não retry. |
 | `CONFLICT` | 409 | Estado em conflito (ex.: WABA já desconectada). | Re-buscar estado atual e reagir. |
-| `IDEMPOTENCY_CONFLICT` | 409 | Mesma `Idempotency-Key` usada com **body diferente**. | Bug: você está reusando key para operações distintas. |
+| `IDEMPOTENCY_CONFLICT` | 422 | Mesma `Idempotency-Key` usada com **body diferente**. | Bug: você está reusando key para operações distintas. |
+| `IDEMPOTENCY_IN_PROGRESS` | 409 | Outra request com a mesma key ainda corre (só rotas de mensagem). | Esperar `Retry-After` e perguntar com a **mesma** key. |
+| `SEND_OUTCOME_UNKNOWN` | 409 | A Meta foi chamada e não se sabe se a mensagem saiu (só rotas de mensagem). | **Não insistir.** Com a mesma key nunca sai de novo. Mostrar a dúvida a uma pessoa; reenviar é decisão dela, com key nova. |
 | `RATE_LIMITED` | 429 | Bucket do app/endpoint estourado. | Respeitar header `Retry-After`. Backoff exponencial após. |
-| `META_UNAVAILABLE` | 502 | Graph API caída ou inalcançável. | Retry com backoff. Operação pode ter sido aceita pela Meta — verificar idempotência. |
+| `META_UNAVAILABLE` | 502 | Graph API caída ou inalcançável. Em `/v1/messages`: não houve conexão, nada foi enviado. | Retry com backoff e a mesma key. |
 | `META_REJECTED` | 422 | Meta retornou erro de negócio (template rejeitado, número inválido, etc.). | Não retry. `details.meta_code` traz código Meta original. |
 | `INTERNAL` | 500 | Bug ou falha inesperada na meta-api. | Reportar com `request_id`. Retry com backoff. |
 
@@ -66,7 +68,7 @@ function mapMetaApiError(error: MetaApiError): UserFacingError {
 
 ## Pegadas com idempotência + erros
 
-- `META_UNAVAILABLE` em `POST /v1/messages` é ambíguo: a Meta pode ter recebido ou não. **Você deve retry com a mesma `Idempotency-Key`** — a meta-api detecta o caso e devolve o resultado da primeira tentativa quando completar.
+- Em `POST /v1/messages`, `META_UNAVAILABLE` e `META_REJECTED` dizem que nada foi enviado: a mesma key pode enviar. A dúvida tem código próprio, `SEND_OUTCOME_UNKNOWN`, e com ela a mesma key nunca envia de novo.
 - `IDEMPOTENCY_CONFLICT` significa que você reusou a mesma key com body diferente. Quase sempre bug. Veja `references/08-idempotency.md`.
 
 ## Códigos Meta importantes (`details.meta_code`)

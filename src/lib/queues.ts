@@ -11,18 +11,20 @@
  *     + backoff custom PRD §10.2 [0s, 30s, 2min, 10min, 1h, 6h]. Necessário
  *     para que o branch terminal `dead_letter` do worker (ver
  *     `src/workers/webhook-delivery.ts`) seja efetivamente alcançado.
- *   - jobId = OutboundJob.id (UUIDv7) ou `${subscription}:${event}` em
- *     webhook-delivery → idempotência da inserção.
+ *   - jobId = OutboundJob.id (UUIDv7), ou os nomes de `deliveryJobId` e
+ *     `mediaJobId` → idempotência da inserção. BullMQ recusa `:` num jobId.
  */
 
 import { Queue, type JobsOptions } from "bullmq";
 
 import { env } from "@/config/env.js";
 
+import { errors } from "./errors.js";
 import { createBullMQConnection } from "./redis.js";
 import type { SealedSecrets } from "./job-seal.js";
 
 export const OUTBOUND_QUEUE = "outbound-meta";
+export const OUTBOUND_CALLBACK_QUEUE = "outbound-callback";
 export const WEBHOOK_DELIVERY_QUEUE = "webhook-delivery";
 export const MEDIA_DOWNLOAD_QUEUE = "media-download";
 
@@ -87,7 +89,35 @@ export function webhookDeliveryJobOptions(): JobsOptions {
   };
 }
 
+/** One event for one subscription is one job, however often it is queued. */
+export const deliveryJobId = (subscriptionId: string, eventId: string): string =>
+  `${subscriptionId}-${eventId}`;
+
+/** One download for each event with media. */
+export const mediaJobId = (eventId: string): string => `media-${eventId}`;
+
+const QUEUED_WITHIN_MS = 5_000;
+
+/**
+ * Waits until the queue has taken the jobs, or fails. The queues' connections
+ * keep a command for as long as Redis is away, and whoever asked would wait
+ * with it. A job that enters after the failure does no harm: its name is the
+ * one the next try gives it.
+ */
+export async function whenQueued(adding: Array<Promise<unknown>>): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<never>((_, refuse) => {
+    timer = setTimeout(() => refuse(errors.internal("The queue did not answer")), QUEUED_WITHIN_MS);
+  });
+  try {
+    await Promise.race([Promise.all(adding), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 let outbound: Queue | null = null;
+let outboundCallback: Queue | null = null;
 let webhookDelivery: Queue | null = null;
 let mediaDownload: Queue | null = null;
 
@@ -99,6 +129,16 @@ export function getOutboundQueue(): Queue {
     });
   }
   return outbound;
+}
+
+export function getOutboundCallbackQueue(): Queue {
+  if (!outboundCallback) {
+    outboundCallback = new Queue(OUTBOUND_CALLBACK_QUEUE, {
+      connection: createBullMQConnection(),
+      defaultJobOptions: DEFAULT_JOB_OPTIONS,
+    });
+  }
+  return outboundCallback;
 }
 
 export function getWebhookDeliveryQueue(): Queue {
@@ -129,6 +169,10 @@ export async function closeQueues(): Promise<void> {
     await outbound.close();
     outbound = null;
   }
+  if (outboundCallback) {
+    await outboundCallback.close();
+    outboundCallback = null;
+  }
   if (webhookDelivery) {
     await webhookDelivery.close();
     webhookDelivery = null;
@@ -141,6 +185,7 @@ export async function closeQueues(): Promise<void> {
 
 export function __resetQueuesForTests(): void {
   outbound = null;
+  outboundCallback = null;
   webhookDelivery = null;
   mediaDownload = null;
 }
@@ -174,6 +219,29 @@ export interface OutboundJobPayload {
    */
   sealed_secrets: SealedSecrets;
   callback_url?: string;
+  /**
+   * Every run of this job claimed its key before it called Meta. Absent in a
+   * job of an earlier version, of which nobody can say what its runs did.
+   */
+  claims?: boolean;
+  /** A job BullMQ gave up, already ended and told by the sweep. */
+  ended?: boolean;
+}
+
+/** What the consumer receives at the `callback_url`. */
+export interface OutboundCallback {
+  job_id: string;
+  status: "sent" | "failed";
+  channel: "whatsapp" | "instagram";
+  provider_message_id: string | null;
+  error: { code: string; message: string } | null;
+}
+
+export interface OutboundCallbackPayload {
+  callback: OutboundCallback;
+  callback_url: string;
+  /** Those of the job: the callback's secret is in them. */
+  sealed_secrets: SealedSecrets;
 }
 
 export interface MediaDownloadJobPayload {

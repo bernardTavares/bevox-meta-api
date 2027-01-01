@@ -7,9 +7,9 @@ Fonte canônica: ADR MA-006.
 ## Regras de comportamento
 
 1. **Mesma key + mesmo body** → meta-api retorna o resultado da primeira chamada (cache 24h). Status code idêntico.
-2. **Mesma key + body diferente** → 409 `IDEMPOTENCY_CONFLICT`. Bug do consumidor.
+2. **Mesma key + body diferente** → 422 `IDEMPOTENCY_CONFLICT`. Bug do consumidor.
 3. **Key diferente** → operação executa normalmente.
-4. **Cache window:** 24 horas. Após isso, mesma key vira nova operação.
+4. **Cache window:** 24 horas. Após isso, mesma key vira nova operação. Exceção: a key de uma mensagem sem fim conhecido é guardada por 30 dias.
 
 ## Como derivar a key
 
@@ -68,13 +68,28 @@ async function callWithRetry(req: Request, idempotencyKey: string) {
 
 **A mesma `idempotencyKey`** vai em todas as 3 tentativas. Isso é o ponto.
 
-## Ambiguidade em `META_UNAVAILABLE`
+## Mensagens: uma key entrega no máximo uma
 
-Cenário: você chamou `POST /v1/messages`, recebeu 502 `META_UNAVAILABLE`. A Meta pode ter recebido ou não.
+Em `/v1/messages` e `/v1/messages/async` a key é gravada **antes** de a Meta ser chamada. A mesma key, com o mesmo body, responde:
 
-**Comportamento da meta-api:** ela mantém o registro da operação em `outbound_jobs` em estado `pending`. Worker continua tentando. Em retry seu (mesma key, mesmo body), meta-api reconhece e retorna o estado atual (`pending`, `sent`, `failed`).
+| Como está a primeira request | Resposta | A mesma key envia? |
+|---|---|---|
+| Terminou bem | a resposta dela, com `idempotent-replay: true` | não, já enviou |
+| Ainda corre | 409 `IDEMPOTENCY_IN_PROGRESS` + `Retry-After` | não; pergunte de novo |
+| A Meta foi chamada e ninguém sabe (sem resposta em 10 s, conexão perdida, 5xx, processo morto) | 409 `SEND_OUTCOME_UNKNOWN` | **nunca** (30 dias) |
+| Recusada pela Meta (`META_REJECTED`), limite de uso (`RATE_LIMITED`), sem conexão (`META_UNAVAILABLE`) | a do novo envio | sim |
 
-**Comportamento seu:** retry com mesma key. **Não** crie key nova "por garantia" — vai duplicar.
+**Comportamento seu:** repita à vontade com a mesma key, é seguro. Em `SEND_OUTCOME_UNKNOWN` pare e mostre a dúvida a uma pessoa. Uma key nova envia de novo, e o cliente pode receber duas: só por decisão de quem viu a dúvida, nunca por uma máquina.
+
+No `async`, todo job termina e o fim chega no callback, um por job:
+
+| `status` | `error.code` | O cliente recebeu? |
+|---|---|---|
+| `sent` | — | sim |
+| `failed` | `SEND_OUTCOME_UNKNOWN` | ninguém sabe |
+| `failed` | qualquer outro | não |
+
+O callback é repetido (até 5 vezes) enquanto você não responde 2xx. Trate-o como idempotente por `job_id`.
 
 ## Mensagens com timing crítico
 
